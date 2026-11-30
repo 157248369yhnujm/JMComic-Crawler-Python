@@ -101,6 +101,32 @@ class WebEndToEndTest(unittest.TestCase):
         page.route('**/*', lambda route: route.continue_() if route.request.url.startswith(url + '/') else route.abort())
         return page, url
 
+    def test_overlay_returns_to_shelf_and_skip_link_keeps_the_route(self):
+        page, url = self.browser_page()
+        page.goto(url + '/#local/%E0%A4%A')
+        expect(page.get_by_text('未在本地书架中找到该藏书')).to_be_visible()
+        page.get_by_role('button', name='返回本地书架').click()
+        expect(page).to_have_url(re.compile(r'#local$'))
+        skip = page.locator('.skip-link')
+        skip.focus()
+        skip.press('Enter')
+        expect(page.locator('#main-content')).to_be_focused()
+        expect(page).to_have_url(re.compile(r'#local$'))
+
+        folder = self.fixture.downloads / '[JM123] Overlay Fixture'
+        folder.mkdir()
+        (folder / '001_1.png').write_bytes(self.fixture.image)
+        self.fixture.library.upsert_album('123', 'Overlay Fixture', str(folder), image_count=1)
+        page.reload()
+        page.get_by_text('Overlay Fixture', exact=True).first.click()
+        page.get_by_role('link', name='在线详情页').click()
+        expect(page).to_have_url(re.compile(r'#album/123$'))
+        page.get_by_role('button', name='返回列表').click()
+        expect(page).to_have_url(re.compile(r'#local/123$'))
+        page.get_by_role('button', name='返回书架').click()
+        expect(page).to_have_url(re.compile(r'#local$'))
+        self.assertFalse(self.errors, self.errors)
+
     def test_theme_follows_browser_in_library_and_reader(self):
         page, url = self.browser_page()
         root = page.locator('html')

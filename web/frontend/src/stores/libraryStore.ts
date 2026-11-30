@@ -45,7 +45,6 @@ export const albumTagSetCache = new WeakMap<object, Set<string>>();
 const listeners = new Set<() => void>();
 let activeAbort: AbortController | null = null;
 let requestSeq = 0;
-let appliedSeq = 0;
 let tagSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let completionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -85,7 +84,7 @@ function indexAlbums(albums: LocalAlbum[]) {
 
   for (const album of albums) {
     if (album.album_id) {
-      ownedIds.add(String(album.album_id));
+      if (album.local_available) ownedIds.add(String(album.album_id));
       albumById.set(String(album.album_id), album);
     }
     totalPages += album.image_count || 0;
@@ -116,8 +115,7 @@ export async function loadLocalLibrary(options: { force?: boolean } = {}): Promi
       { signal: controller.signal, timeout: options.force ? 90_000 : 30_000 }
     );
 
-    if (seq < appliedSeq) return state.albums;
-    appliedSeq = seq;
+    if (seq !== requestSeq) return state.albums;
 
     const albums = Array.isArray(res?.albums) ? res.albums : [];
     const indexed = indexAlbums(albums);
@@ -136,7 +134,7 @@ export async function loadLocalLibrary(options: { force?: boolean } = {}): Promi
     if (err instanceof ApiError && err.code === 'ABORTED') {
       return state.albums;
     }
-    if (seq < appliedSeq) return state.albums;
+    if (seq !== requestSeq) return state.albums;
     const unavailable =
       err instanceof ApiError &&
       (err.httpStatus === 503 || err.code === 'LIBRARY_UNAVAILABLE');
@@ -170,7 +168,18 @@ export function findLocalBook(keyOrId: string): LocalAlbum | null {
 }
 
 export async function startLibraryTagSync(payload: { album_ids?: string[]; force?: boolean } = {}) {
-  const res = await api.syncTags(payload);
+  let res;
+  try {
+    res = await api.syncTags(payload);
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.httpStatus !== 409) throw error;
+    const status = await api.getTagSyncStatus({ timeout: 10_000 });
+    state = { ...state, tagSync: status };
+    emit();
+    if (status.running) scheduleTagSyncPoll();
+    else void loadLocalLibrary({ force: false });
+    return { total: status.total };
+  }
   if (!res.total || res.total === 0) {
     return res;
   }
@@ -190,7 +199,7 @@ export async function startLibraryTagSync(payload: { album_ids?: string[]; force
   return res;
 }
 
-function scheduleTagSyncPoll() {
+function scheduleTagSyncPoll(failures = 0) {
   if (tagSyncTimer) clearTimeout(tagSyncTimer);
   tagSyncTimer = setTimeout(async () => {
     tagSyncTimer = null;
@@ -206,11 +215,15 @@ function scheduleTagSyncPoll() {
         // Non-destructive store update — never hijacks active route!
         void loadLocalLibrary({ force: false });
       }
-    } catch {
-      // Stop runaway infinite loop on persistent error; retry gently up to once
+    } catch (error) {
+      if (failures < 2) {
+        scheduleTagSyncPoll(failures + 1);
+        return;
+      }
       state = {
         ...state,
-        tagSync: { ...state.tagSync, running: false },
+        tagSync: { ...state.tagSync, running: false,
+          error: error instanceof Error ? error.message : '无法查询标签同步进度' },
       };
       emit();
     }

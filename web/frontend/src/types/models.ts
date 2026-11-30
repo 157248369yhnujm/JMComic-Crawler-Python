@@ -90,6 +90,7 @@ export type DownloadStatus = 'pending' | 'queued' | 'running' | 'completed' | 'f
 
 export interface DownloadTask {
   task_id: string;
+  created_at?: number;
   type: 'album' | 'photo';
   jm_id: string;
   status: DownloadStatus;
@@ -230,6 +231,7 @@ export interface AlbumTagInfo {
   tag_search: string[];
   all_tags: TagDetail[];
   manual_tags: string[];
+  manual_tags_canonical?: string[];
   raw_tags: RawTagRecord[];
 }
 

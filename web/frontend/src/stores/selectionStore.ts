@@ -4,7 +4,8 @@ import type { BatchDownloadMetaItem } from '../types/models';
 export type SelectionScope = 'online' | 'local';
 
 export interface SelectionSnapshot {
-  batchMode: boolean;
+  onlineBatchMode: boolean;
+  localBatchMode: boolean;
   onlineScopeKey: string;
   onlineIds: Set<string>;
   onlineMeta: Map<string, BatchDownloadMetaItem>;
@@ -13,7 +14,8 @@ export interface SelectionSnapshot {
 }
 
 let state: SelectionSnapshot = {
-  batchMode: false,
+  onlineBatchMode: false,
+  localBatchMode: false,
   onlineScopeKey: '',
   onlineIds: new Set(),
   onlineMeta: new Map(),
@@ -30,9 +32,10 @@ function emit() {
   for (const fn of listeners) fn();
 }
 
-export function setBatchMode(active: boolean) {
-  if (state.batchMode === active) return;
-  state = { ...state, batchMode: active };
+export function setBatchMode(scope: SelectionScope, active: boolean) {
+  const key = scope === 'local' ? 'localBatchMode' : 'onlineBatchMode';
+  if (state[key] === active) return;
+  state = { ...state, [key]: active };
   emit();
 }
 
@@ -48,17 +51,11 @@ export function setDedupSimilar(enabled: boolean) {
 export function syncOnlineSelectionScope(scopeKey: string) {
   if (state.onlineScopeKey === scopeKey) return;
   lastClickedOnlineId = null;
-  if (state.onlineIds.size > 0) {
-    state = {
-      ...state,
-      onlineScopeKey: scopeKey,
-      onlineIds: new Set(),
-      onlineMeta: new Map(),
-    };
-    emit();
-  } else {
-    state = { ...state, onlineScopeKey: scopeKey };
-  }
+  state = {
+    ...state, onlineScopeKey: scopeKey, onlineBatchMode: false,
+    onlineIds: new Set(), onlineMeta: new Map(),
+  };
+  emit();
 }
 
 export function toggleOnlineSelect(
@@ -117,10 +114,10 @@ export function addManyOnlineSelect(items: BatchDownloadMetaItem[]) {
 
 export function clearOnlineSelection() {
   lastClickedOnlineId = null;
-  if (state.onlineIds.size === 0 && !state.batchMode) return;
+  if (state.onlineIds.size === 0 && !state.onlineBatchMode) return;
   state = {
     ...state,
-    batchMode: false,
+    onlineBatchMode: false,
     onlineIds: new Set(),
     onlineMeta: new Map(),
   };
@@ -169,12 +166,20 @@ export function selectManyLocalKeys(keys: string[]) {
 
 export function clearLocalSelection() {
   lastClickedLocalKey = null;
-  if (state.localKeys.size === 0 && !state.batchMode) return;
+  if (state.localKeys.size === 0 && !state.localBatchMode) return;
   state = {
     ...state,
-    batchMode: false,
+    localBatchMode: false,
     localKeys: new Set(),
   };
+  emit();
+}
+
+export function pruneLocalSelection(validKeys: ReadonlySet<string>) {
+  if (lastClickedLocalKey && !validKeys.has(lastClickedLocalKey)) lastClickedLocalKey = null;
+  const localKeys = new Set([...state.localKeys].filter((key) => validKeys.has(key)));
+  if (localKeys.size === state.localKeys.size) return;
+  state = { ...state, localKeys };
   emit();
 }
 

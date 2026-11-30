@@ -6,6 +6,7 @@ export interface AuthSnapshot {
   loggedIn: boolean;
   username: string | null;
   loading: boolean;
+  favoriteVersion: number;
 }
 
 let state: AuthSnapshot = {
@@ -13,6 +14,7 @@ let state: AuthSnapshot = {
   loggedIn: false,
   username: null,
   loading: false,
+  favoriteVersion: 0,
 };
 
 const favoriteCache = new Map<string, boolean>();
@@ -27,49 +29,52 @@ function setState(patch: Partial<AuthSnapshot>) {
   emit();
 }
 
+let authRequest = 0;
+
+function applyAccount(loggedIn: boolean, username: string | null) {
+  const changed = state.loggedIn !== loggedIn || state.username !== username;
+  if (changed || !loggedIn) favoriteCache.clear();
+  setState({
+    initialized: true, loggedIn, username, loading: false,
+    favoriteVersion: state.favoriteVersion + Number(changed),
+  });
+}
+
 export async function checkAuthStatus(): Promise<AuthSnapshot> {
+  if (state.loading) return state;
+  const request = ++authRequest;
   try {
     const res = await api.loginStatus();
-    setState({
-      initialized: true,
-      loggedIn: Boolean(res.logged_in),
-      username: res.username || null,
-    });
+    if (request === authRequest) {
+      applyAccount(Boolean(res.logged_in), res.logged_in ? res.username || null : null);
+    }
   } catch {
-    setState({ initialized: true });
+    if (request === authRequest) setState({ initialized: true });
   }
   return state;
 }
 
 export async function loginAccount(username: string, password: string): Promise<void> {
+  const request = ++authRequest;
   setState({ loading: true });
   try {
     const res = await api.login(username, password);
-    favoriteCache.clear();
-    setState({
-      initialized: true,
-      loggedIn: true,
-      username: res.username || username.trim(),
-      loading: false,
-    });
-  } catch (err) {
-    setState({ loading: false });
-    throw err;
+    if (request === authRequest) applyAccount(true, res.username || username.trim());
+  } catch (error) {
+    if (request === authRequest) setState({ loading: false });
+    throw error;
   }
 }
 
 export async function logoutAccount(): Promise<void> {
+  const request = ++authRequest;
   setState({ loading: true });
   try {
     await api.logout();
-  } finally {
-    favoriteCache.clear();
-    setState({
-      initialized: true,
-      loggedIn: false,
-      username: null,
-      loading: false,
-    });
+    if (request === authRequest) applyAccount(false, null);
+  } catch (error) {
+    if (request === authRequest) setState({ loading: false });
+    throw error;
   }
 }
 
@@ -78,8 +83,9 @@ export function getCachedFavorite(albumId: string): boolean | undefined {
 }
 
 export function setCachedFavorite(albumId: string, favorited: boolean) {
+  if (favoriteCache.get(String(albumId)) === favorited) return;
   favoriteCache.set(String(albumId), favorited);
-  emit();
+  setState({ favoriteVersion: state.favoriteVersion + 1 });
 }
 
 export function subscribeAuth(listener: () => void): () => void {

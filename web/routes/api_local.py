@@ -657,7 +657,11 @@ def set_album_tags_api(album_id):
         if not isinstance(body, dict):
             raise ValueError('需要 JSON 对象')
         tags = validate_tags(body.get('tags'))
-        db.replace_manual_tags(album_id, tags)
+        exclude = validate_tags(body.get('exclude', []), 'exclude')
+        with db.transaction():
+            db.replace_manual_tags(album_id, tags)
+            if exclude:
+                db.remove_tag_batch([album_id], exclude)
         return ok()
     except ValueError as e:
         return err(str(e), 400)

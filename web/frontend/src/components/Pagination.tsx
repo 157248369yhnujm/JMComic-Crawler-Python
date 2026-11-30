@@ -9,12 +9,13 @@ export interface PaginationProps {
 }
 
 export const Pagination: React.FC<PaginationProps> = ({
-  currentPage,
+  currentPage: requestedPage,
   pageCount,
   totalItems,
   onPageChange,
 }) => {
   const [jumpText, setJumpText] = useState('');
+  const currentPage = Math.max(1, Math.min(pageCount, Math.trunc(requestedPage) || 1));
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -28,7 +29,12 @@ export const Pagination: React.FC<PaginationProps> = ({
       ) {
         return;
       }
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if ((e.key === '[' || e.key === ']') &&
+          Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], dialog[open]'))
+            .some((dialog) => dialog.getClientRects().length > 0 && getComputedStyle(dialog).visibility === 'visible')) {
+        return;
+      }
       if (e.key === '[' && currentPage > 1) {
         e.preventDefault();
         onPageChange(currentPage - 1);

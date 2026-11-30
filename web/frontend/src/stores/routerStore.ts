@@ -30,6 +30,15 @@ const ROOT_PAGES = new Set<PageName>([
   'settings',
 ]);
 
+function decodeRouteParam(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch (error) {
+    if (error instanceof URIError) return value;
+    throw error;
+  }
+}
+
 export function parseHashRoute(hashStr: string): ParsedRoute {
   const clean = (hashStr || '').replace(/^#/, '');
   if (!clean) {
@@ -51,7 +60,7 @@ export function parseHashRoute(hashStr: string): ParsedRoute {
     return {
       rawHash: '#' + clean,
       page: 'album',
-      param: decodeURIComponent(pathPart.slice('album/'.length)),
+      param: decodeRouteParam(pathPart.slice('album/'.length)),
       query,
       queryString,
     };
@@ -61,7 +70,7 @@ export function parseHashRoute(hashStr: string): ParsedRoute {
     return {
       rawHash: '#' + clean,
       page: 'local-detail',
-      param: decodeURIComponent(pathPart.slice('local/'.length)),
+      param: decodeRouteParam(pathPart.slice('local/'.length)),
       query,
       queryString,
     };
@@ -124,11 +133,11 @@ function handleLocationChange() {
     if (ROOT_PAGES.has(next.page)) {
       const savedY = scrollCache.get(next.rawHash);
       requestAnimationFrame(() => {
-        window.scrollTo({ top: savedY ?? 0, behavior: 'instant' as ScrollBehavior });
+        if (currentRoute === next) window.scrollTo({ top: savedY ?? 0, behavior: 'instant' as ScrollBehavior });
       });
     } else if (next.page !== 'reader') {
       requestAnimationFrame(() => {
-        window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+        if (currentRoute === next) window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
       });
     }
   }
@@ -148,47 +157,58 @@ export function navigate(hash: string, options: { replace?: boolean; preserveScr
     scrollCache.set(currentRoute.rawHash, window.scrollY || 0);
   }
 
-  const nextState = {
-    ...(window.history.state || {}),
-    parentHash:
-      currentRoute.page !== 'reader'
-        ? currentRoute.rawHash
-        : window.history.state?.parentHash || lastRootHash,
-  };
-
-  if (options.replace) {
-    window.history.replaceState(nextState, '', target);
-  } else {
-    window.history.pushState(nextState, '', target);
-  }
-
   const next = parseHashRoute(target);
+  const trail = readOverlayTrail();
+  let parents: string[] = [];
+  if (!ROOT_PAGES.has(next.page)) {
+    if (ROOT_PAGES.has(currentRoute.page)) {
+      parents = [currentRoute.rawHash];
+    } else if (options.replace || currentRoute.page === 'reader') {
+      parents = trail;
+    } else {
+      const repeated = trail.indexOf(next.rawHash);
+      parents = repeated >= 0 ? trail.slice(0, repeated) : [...trail, currentRoute.rawHash];
+    }
+  }
+  writeRoute(next, parents, Boolean(options.replace), Boolean(options.preserveScroll));
+}
+
+function readOverlayTrail(): string[] {
+  const { overlayParents, parentHash } = window.history.state || {};
+  if (Array.isArray(overlayParents)) return overlayParents;
+  return typeof parentHash === 'string' && parentHash.startsWith('#') && !parentHash.startsWith('#reader')
+    ? [parentHash] : [];
+}
+
+function writeRoute(next: ParsedRoute, parents: string[], replace: boolean, preserveScroll = false) {
+  const historyState = {
+    ...window.history.state,
+    overlayParents: parents,
+    parentHash: parents[parents.length - 1],
+  };
+  if (replace) window.history.replaceState(historyState, '', next.rawHash);
+  else window.history.pushState(historyState, '', next.rawHash);
+
   if (ROOT_PAGES.has(next.page)) {
     lastRootHash = next.rawHash;
   }
   currentRoute = next;
   emit();
 
-  if (!options.preserveScroll && next.page !== 'reader') {
+  if (!preserveScroll && next.page !== 'reader') {
     const savedY = ROOT_PAGES.has(next.page) ? scrollCache.get(next.rawHash) : 0;
     requestAnimationFrame(() => {
-      window.scrollTo({ top: savedY ?? 0, behavior: 'instant' as ScrollBehavior });
+      if (currentRoute === next) window.scrollTo({ top: savedY ?? 0, behavior: 'instant' as ScrollBehavior });
     });
   }
 }
 
 export function navigateBackFromOverlay(fallbackHash?: string) {
   if (typeof window === 'undefined') return;
-  const parentHash = window.history.state?.parentHash;
-  if (parentHash && typeof parentHash === 'string' && !parentHash.startsWith('#reader')) {
-    navigate(parentHash);
-    return;
-  }
-  if (fallbackHash) {
-    navigate(fallbackHash);
-    return;
-  }
-  navigate(lastRootHash || '#home');
+  const parents = readOverlayTrail().filter((hash) => hash !== currentRoute.rawHash);
+  const parent = parents.pop();
+  const fallback = lastRootHash !== '#home' ? lastRootHash : fallbackHash || lastRootHash;
+  writeRoute(parseHashRoute(parent || fallback), parents, true);
 }
 
 export function getLastRootHash(): string {

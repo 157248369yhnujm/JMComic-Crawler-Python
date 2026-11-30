@@ -64,7 +64,7 @@ export function getUnifiedBookmark(options: {
     keysToCheck.push(`local_zip:${aid}`, aid);
   }
   if (dir) {
-    keysToCheck.push(dir.startsWith('zip:') ? `local_${dir}` : `local_${dir}`);
+    keysToCheck.push(`local_${dir}`);
   }
 
   const seen = new Set<string>();

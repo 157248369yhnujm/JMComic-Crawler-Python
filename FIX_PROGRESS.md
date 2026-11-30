@@ -52,8 +52,8 @@ git -c user.name="Audit Fixer" -c user.email="audit@local" commit -m "..."
 | --- | --- | --- | --- |
 | Checkpoint 0 | 修复前 `web/` 源码基线快照 | `6566bb5` | 已通过（94 Py + 30 SDK + Node + tsc） |
 | **Stage 1（已完成）** | 后端安全、设置校验、客户端生命周期、收藏分页与 401 刷新、排行/搜索校验、封面安全与解扰、`app.py`/`cache_files.py` | `dc84552` | **已通过**（104 Py + 30 SDK + Node 全绿，新增 `web/tests/test_audit_stage1_backend_routes.py` 10 项测试） |
-| **Stage 2（已验证）** | 后端核心：`tag_manager.py`、`db.py`、`download_storage.py`、`download_manager.py`、`migrate_to_db.py`、`api_album.py`、`api_download.py`、`api_stream.py`、`api_local.py` | 见本台账更新所在的提交 | 115 项 Web、30 项 SDK、21 项 Node 测试通过 |
-| Stage 3（进行中） | 前端核心：`client.ts`、`routerStore.ts`、`main.tsx`、`transferStore.ts`、`selectionStore.ts`、`authStore.ts`、`libraryStore.ts`、`bookmarkStore.ts`、`coverLoader.ts`、`format.ts`、`tagLogic.ts`、`queueParser.ts`、`BookTagModal.tsx`、`TagStudioModal.tsx`、`OnlineBatchBar.tsx`、`Pagination.tsx`、`TransferDrawer.tsx` | 未开始 | 待实施与验证 |
+| **Stage 2（已验证）** | 后端核心：`tag_manager.py`、`db.py`、`download_storage.py`、`download_manager.py`、`migrate_to_db.py`、`api_album.py`、`api_download.py`、`api_stream.py`、`api_local.py` | `2c8842f` | 115 项 Web、30 项 SDK、21 项 Node 测试通过 |
+| Stage 3 | 前端核心：`client.ts`、`routerStore.ts`、`main.tsx`、`transferStore.ts`、`selectionStore.ts`、`authStore.ts`、`libraryStore.ts`、`bookmarkStore.ts`、`coverLoader.ts`、`format.ts`、`tagLogic.ts`、`queueParser.ts`、`BookTagModal.tsx`、`TagStudioModal.tsx`、`OnlineBatchBar.tsx`、`Pagination.tsx`、`TransferDrawer.tsx` | 见本台账更新所在的提交 | TypeScript、生产构建、27 项 Node 测试及导航浏览器回归 |
 | Stage 4 | 前端页面与阅读器：全部 9 个页面 + `ReaderView.tsx` + `scrollPhysics.ts` + 前端构建至 `web/static/` | 未开始 | 待实施与验证 |
 | Stage 5 | 全量回归 + 重新运行 3 个动态复现脚本确认 0 复现 + 输出最终修复报告 | 未开始 | 待实施与验证 |
 
@@ -62,7 +62,7 @@ git -c user.name="Audit Fixer" -c user.email="audit@local" commit -m "..."
 - Stage 1 复核确认 `dc84552` 与 `896a09e` 均在目标分支，重跑交接基线通过 104 项 Web、30 项 SDK 和 21 项 Node 测试。
 - Stage 2 以合成 PNG/JPEG 与临时 SQLite 数据库新增 11 项回归，覆盖标签事务与并发、归档重扫、缓存过期、混合章节与条件请求、后台同步恢复、删除互斥、导出、损坏归档和下载队列。迁移 CLI 的 `--help` 实测通过。
 - ZIP 增量重建逐项完成旧文件的校验后写入新包。目录与 ZIP 共用章节识别及排序。PDF 和长图在现有暂存发布流程中生成，单章导出使用含章节编号的文件名。
-- Stage 3 已开始。浏览器验证继续使用 `web/tests/isolated_web.py` 的合成图片与模拟上游。
+- Stage 3 补齐路由返回、取消分类、下载事件一致性、账户缓存、标签编辑及覆层交互。手动标签按规范名展示，保存继续使用原始拼写。浏览器验证使用 `web/tests/isolated_web.py` 的合成图片与模拟上游。
 
 ---
 

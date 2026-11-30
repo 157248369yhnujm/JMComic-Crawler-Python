@@ -274,11 +274,11 @@ export const FavoritesPage: React.FC = () => {
 
             <button
               type="button"
-              className={`folio-btn subtle sm ${selection.batchMode ? 'active' : ''}`}
-              onClick={() => setBatchMode(!selection.batchMode)}
+              className={`folio-btn subtle sm ${selection.onlineBatchMode ? 'active' : ''}`}
+              onClick={() => setBatchMode('online', !selection.onlineBatchMode)}
             >
               <CheckSquare size={13} />
-              <span>{selection.batchMode ? '退出多选' : '多选归档'}</span>
+              <span>{selection.onlineBatchMode ? '退出多选' : '多选归档'}</span>
             </button>
 
             <button type="button" className="folio-btn ghost sm" onClick={handleLogout}>
@@ -351,7 +351,7 @@ export const FavoritesPage: React.FC = () => {
                     isOwnedLocally={owned}
                     bookmarkPage={bm?.curPg}
                     bookmarkTotal={bm?.totalPg || item.page_count}
-                    batchMode={selection.batchMode}
+                    batchMode={selection.onlineBatchMode}
                     selected={selection.onlineIds.has(aid)}
                     onToggleSelect={(shiftKey) =>
                       toggleOnlineSelect(

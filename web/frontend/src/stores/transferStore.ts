@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { api } from '../api/client';
-import type { DownloadProgress, DownloadStatus, DownloadTask } from '../types/models';
+import type { DownloadStatus, DownloadTask } from '../types/models';
 
 export interface TransferSnapshot {
   tasks: DownloadTask[];
@@ -55,7 +55,29 @@ function emit() {
   for (const fn of listeners) fn();
 }
 
-function updateTasks(nextTasks: DownloadTask[], explicitActiveCount?: number) {
+const statusOrder: Record<DownloadStatus, number> = {
+  pending: 0, queued: 1, running: 2, cancelled: 3, failed: 3, completed: 3,
+};
+
+function newestTask(existing: DownloadTask, incoming: DownloadTask): DownloadTask {
+  return statusOrder[existing.status] > statusOrder[incoming.status] ? existing : incoming;
+}
+
+function applySnapshot(tasks: DownloadTask[]) {
+  appliedRequestSeq = ++listRequestSeq;
+  const existing = new Map(state.tasks.map((task) => [task.task_id, task]));
+  updateTasks(tasks.map((task) => {
+    const previous = existing.get(task.task_id);
+    return previous ? newestTask(previous, task) : task;
+  }));
+}
+
+function updateTasks(tasks: DownloadTask[]) {
+  const nextTasks = [...tasks].sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0));
+  const present = new Set(nextTasks.map((task) => task.task_id));
+  for (const id of prevStatusById.keys()) {
+    if (!present.has(id)) prevStatusById.delete(id);
+  }
   const completedNow: DownloadTask[] = [];
 
   for (const task of nextTasks) {
@@ -68,8 +90,7 @@ function updateTasks(nextTasks: DownloadTask[], explicitActiveCount?: number) {
     }
   }
 
-  const activeCount =
-    typeof explicitActiveCount === 'number' ? explicitActiveCount : countActiveTasks(nextTasks);
+  const activeCount = countActiveTasks(nextTasks);
 
   state = {
     ...state,
@@ -115,98 +136,50 @@ function openSseStream() {
     state = { ...state, streaming: true };
     emit();
 
-    es.addEventListener('snapshot', (ev: MessageEvent) => {
+    es.addEventListener('snapshot', (event: MessageEvent<string>) => {
+      if (eventSource !== es) return;
       try {
-        const payload = JSON.parse(ev.data) as { tasks?: DownloadTask[] };
-        if (Array.isArray(payload.tasks) && payload.tasks.length > 0) {
-          const map = new Map<string, DownloadTask>();
-          for (const existing of state.tasks) map.set(existing.task_id, existing);
-          for (const incoming of payload.tasks) {
-            const prev = map.get(incoming.task_id);
-            map.set(incoming.task_id, prev ? { ...prev, ...incoming } : incoming);
-          }
-          updateTasks(Array.from(map.values()));
-        }
+        const payload = JSON.parse(event.data) as { tasks?: DownloadTask[] };
+        if (Array.isArray(payload.tasks)) applySnapshot(payload.tasks);
       } catch {
-        // ignore malformed frame
+        // Ignore malformed frames.
       }
     });
 
-    es.addEventListener('progress', (ev: MessageEvent) => {
+    function applyTaskEvent(event: MessageEvent<string>) {
+      if (eventSource !== es) return;
       try {
-        const payload = JSON.parse(ev.data) as {
-          task_id: string;
-          status: DownloadStatus;
-          jm_id: string;
-          kind: 'album' | 'photo';
-          progress: Partial<DownloadProgress>;
+        const { task_id, status, jm_id, kind, progress, save_path, error, created_at, extras } =
+          JSON.parse(event.data) as Partial<DownloadTask> & { kind?: DownloadTask['type'] };
+        if (!task_id || !status) return;
+        appliedRequestSeq = ++listRequestSeq;
+        const existing = state.tasks.find((task) => task.task_id === task_id);
+        const incoming: DownloadTask = {
+          ...existing,
+          task_id,
+          type: kind ?? existing?.type ?? 'album',
+          jm_id: jm_id ?? existing?.jm_id ?? '',
+          status,
+          progress: { ...existing?.progress, ...progress },
+          save_path: save_path ?? existing?.save_path,
+          error: error ?? existing?.error,
+          created_at: created_at ?? existing?.created_at,
+          extras: extras ?? existing?.extras,
         };
-        if (!payload.task_id) return;
-        let found = false;
-        const next = state.tasks.map((t) => {
-          if (t.task_id !== payload.task_id) return t;
-          found = true;
-          return {
-            ...t,
-            status: payload.status || t.status,
-            progress: { ...(t.progress || {}), ...(payload.progress || {}) },
-          };
-        });
-        if (!found) {
-          next.unshift({
-            task_id: payload.task_id,
-            type: payload.kind || 'album',
-            jm_id: payload.jm_id || '',
-            status: payload.status || 'running',
-            progress: payload.progress || {},
-          });
-        }
+        const next = existing
+          ? state.tasks.map((task) => task.task_id === task_id ? newestTask(task, incoming) : task)
+          : [incoming, ...state.tasks];
         updateTasks(next);
       } catch {
-        // ignore
+        // Ignore malformed frames.
       }
-    });
+    }
 
-    es.addEventListener('status', (ev: MessageEvent) => {
-      try {
-        const payload = JSON.parse(ev.data) as {
-          task_id: string;
-          status: DownloadStatus;
-          jm_id: string;
-          kind: 'album' | 'photo';
-          save_path?: string;
-          error?: string;
-        };
-        if (!payload.task_id) return;
-        let found = false;
-        const next = state.tasks.map((t) => {
-          if (t.task_id !== payload.task_id) return t;
-          found = true;
-          return {
-            ...t,
-            status: payload.status,
-            save_path: payload.save_path ?? t.save_path,
-            error: payload.error ?? t.error,
-          };
-        });
-        if (!found) {
-          next.unshift({
-            task_id: payload.task_id,
-            type: payload.kind || 'album',
-            jm_id: payload.jm_id || '',
-            status: payload.status,
-            save_path: payload.save_path,
-            error: payload.error,
-          });
-        }
-        updateTasks(next);
-      } catch {
-        // ignore
-      }
-    });
+    es.addEventListener('progress', applyTaskEvent);
+    es.addEventListener('status', applyTaskEvent);
 
     es.onerror = () => {
-      closeSseStream();
+      if (eventSource === es) closeSseStream();
     };
   } catch {
     closeSseStream();
@@ -241,11 +214,7 @@ export async function refreshDownloads(): Promise<TransferSnapshot> {
     if (seq < appliedRequestSeq) {
       return state;
     }
-    appliedRequestSeq = seq;
-    const tasks = Array.isArray(res?.tasks) ? res.tasks : [];
-    const activeCount =
-      typeof res?.active_count === 'number' ? res.active_count : countActiveTasks(tasks);
-    updateTasks(tasks, activeCount);
+    applySnapshot(Array.isArray(res?.tasks) ? res.tasks : []);
   } catch {
     // silently retain current snapshot on transient error
   }

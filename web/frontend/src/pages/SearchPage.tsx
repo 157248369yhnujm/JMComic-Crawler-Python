@@ -245,11 +245,11 @@ export const SearchPage: React.FC = () => {
           {items.length > 0 && (
             <button
               type="button"
-              className={`folio-btn subtle sm ${selection.batchMode ? 'active' : ''}`}
-              onClick={() => setBatchMode(!selection.batchMode)}
+              className={`folio-btn subtle sm ${selection.onlineBatchMode ? 'active' : ''}`}
+              onClick={() => setBatchMode('online', !selection.onlineBatchMode)}
             >
               <CheckSquare size={14} />
-              <span>{selection.batchMode ? '退出多选' : '多选批量入列'}</span>
+              <span>{selection.onlineBatchMode ? '退出多选' : '多选批量入列'}</span>
             </button>
           )}
         </div>
@@ -489,7 +489,7 @@ export const SearchPage: React.FC = () => {
                   isOwnedLocally={owned}
                   bookmarkPage={bm?.curPg}
                   bookmarkTotal={bm?.totalPg || item.page_count}
-                  batchMode={selection.batchMode}
+                  batchMode={selection.onlineBatchMode}
                   selected={selection.onlineIds.has(aid)}
                   onToggleSelect={(shiftKey) =>
                     toggleOnlineSelect(
