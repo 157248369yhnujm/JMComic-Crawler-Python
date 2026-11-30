@@ -44,7 +44,7 @@ def search():
     try:
         search_type = int(request.args.get('type', '0'))
         page_num = int(request.args.get('page', '1'))
-        if page_num < 1:
+        if page_num < 1 or search_type not in (0, 1, 2, 3, 4):
             raise ValueError
     except ValueError:
         return err('搜索页码或类型无效', 400, 'INVALID_QUERY')
@@ -54,8 +54,8 @@ def search():
         category = request.args.get('category', None)
         sub_category = request.args.get('sub_category', None)
 
-        if not query and search_type == 0:
-            return jsonify({"success": False, "error": "请输入搜索关键词"})
+        if not query:
+            return err('请输入搜索关键词', 400, 'INVALID_QUERY')
 
         client = get_client()
 

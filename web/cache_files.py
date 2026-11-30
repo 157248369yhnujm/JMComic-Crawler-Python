@@ -8,12 +8,13 @@ import time
 
 _log = logging.getLogger('web.cache')
 _maintenance_lock = Lock()
-_next_sweep = 0.0
-_sweeping = False
+_next_sweeps: dict[str, float] = {}
+_sweeping_roots: set[str] = set()
 
 
 def atomic_cache_write(path, content):
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with NamedTemporaryFile(dir=path.parent, prefix='.cache-', suffix='.tmp', delete=False) as output:
@@ -64,27 +65,28 @@ def _expire_files(entries, cutoff):
 
 
 def schedule_cache_sweep(root):
-    global _next_sweep, _sweeping
+    key = os.path.abspath(os.fspath(root))
     with _maintenance_lock:
         now = time.monotonic()
-        if _sweeping or now < _next_sweep:
+        prev_next = _next_sweeps.get(key, 0.0)
+        if key in _sweeping_roots or now < prev_next:
             return
-        _next_sweep = now + 3600
-        _sweeping = True
+        _next_sweeps[key] = now + 3600
+        _sweeping_roots.add(key)
     try:
-        Thread(target=_sweep, args=(root,), name='web-cache-sweep', daemon=True).start()
+        Thread(target=_sweep, args=(key,), name='web-cache-sweep', daemon=True).start()
     except RuntimeError:
         with _maintenance_lock:
-            _sweeping = False
+            _sweeping_roots.discard(key)
+            _next_sweeps[key] = prev_next
         _log.warning('缓存清理线程无法启动')
 
 
-def _sweep(root):
-    global _sweeping
+def _sweep(root_key):
     try:
-        removed = expire_cache(root)
+        removed = expire_cache(root_key)
         if removed:
             _log.info('缓存清理移除 %s 个过期文件', removed)
     finally:
         with _maintenance_lock:
-            _sweeping = False
+            _sweeping_roots.discard(root_key)

@@ -108,7 +108,8 @@ from routes.api_cover import _cover_exists_from_path, _cover_exists_clear  # noq
 
 def _get_local_cover_cache_path(album_id):
     # LOCAL_COVER_CACHE_DIR 由 create_app 启动时一次性 mkdir；省掉每次请求的 syscall
-    return os.path.join(LOCAL_COVER_CACHE_DIR, f'{album_id}.png')
+    clean_aid = parse_id(album_id)
+    return safe_join(LOCAL_COVER_CACHE_DIR, f'{clean_aid}.png')
 
 
 def invalidate_local_cache():
@@ -1122,6 +1123,19 @@ def serve_local_cover(album_id):
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+_RESERVED_DOWNLOAD_DIRS = {'zip', '.jmcomic-staging'}
+_ALLOWED_IMAGE_EXTS = {'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'}
+
+
+def _resolve_album_subdir(download_dir: str, dir_name: str) -> str:
+    if not dir_name or dir_name in _RESERVED_DOWNLOAD_DIRS:
+        raise UnsafePathError('非法目录名')
+    target = normalize_under(download_dir, dir_name)
+    if not target:
+        raise UnsafePathError('非法路径')
+    return target
+
+
 @local_bp.route('/api/local/covers-batch', methods=['POST'])
 def batch_local_covers():
     """批量返回本地封面缓存状态。
@@ -1129,14 +1143,25 @@ def batch_local_covers():
     返回: {"covers": {album_id: cached_path_or_none, ...}}
     前端据此决定走缓存 URL 还是触发 /api/local/cover/{id} 请求。"""
     try:
-        body = request.get_json(silent=True) or {}
-        album_ids = [str(a) for a in (body.get('ids') or [])][:50]
+        body = request.get_json(silent=True)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            return err('请求体必须是 JSON 对象', 400, 'INVALID_QUERY')
+        raw_ids = body.get('ids')
+        if raw_ids is None:
+            raw_ids = []
+        if not isinstance(raw_ids, list):
+            return err('ids 必须是数组', 400, 'INVALID_QUERY')
+
         result = {}
-        for aid in album_ids:
-            cache_path = _get_local_cover_cache_path(aid)
-            # 单次 stat + 走共享内存映射；避免双重 exists/getsize
+        for raw in raw_ids[:50]:
+            try:
+                aid = parse_id(raw)
+                cache_path = _get_local_cover_cache_path(aid)
+            except (ValueError, UnsafePathError):
+                continue
             if _cover_exists_from_path(cache_path):
-                # 命中：直接给前端一个可用的 API URL（命中磁盘缓存时极快，且会被 HTTP 缓存复用）
                 result[aid] = f"/api/local/cover/{aid}"
             else:
                 result[aid] = None
@@ -1161,9 +1186,8 @@ def serve_dir_cover():
         if not download_dir:
             return jsonify({"success": False, "error": "下载目录不存在"}), 404
 
-        # 安全：只允许 download_dir 下的子目录
         try:
-            target_dir = safe_join(download_dir, dir_name)
+            target_dir = _resolve_album_subdir(download_dir, dir_name)
         except UnsafePathError:
             return err("非法路径", status=403)
 
@@ -1175,7 +1199,7 @@ def serve_dir_cover():
             fpath = os.path.join(target_dir, f)
             if os.path.isfile(fpath):
                 ext = f.rsplit('.', 1)[-1].lower() if '.' in f else ''
-                if ext in ('jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'):
+                if ext in _ALLOWED_IMAGE_EXTS:
                     mime_map = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
                                 'png': 'image/png', 'webp': 'image/webp',
                                 'gif': 'image/gif', 'bmp': 'image/bmp'}
@@ -1208,7 +1232,7 @@ def list_dir_images():
             return jsonify({"success": False, "error": "下载目录不存在"}), 404
 
         try:
-            target_dir = safe_join(download_dir, dir_name)
+            target_dir = _resolve_album_subdir(download_dir, dir_name)
         except UnsafePathError:
             return err("非法路径", status=403)
 
@@ -1222,7 +1246,7 @@ def list_dir_images():
                     fpath = os.path.join(target_dir, f)
                     if os.path.isfile(fpath):
                         ext = f.rsplit('.', 1)[-1].lower() if '.' in f else ''
-                        if ext in ('jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'):
+                        if ext in _ALLOWED_IMAGE_EXTS:
                             images.append(f)
         except OSError as e:
             _log.warning(f'扫描 {target_dir} 失败: {e}')
@@ -1250,19 +1274,21 @@ def serve_dir_image():
             return jsonify({"success": False, "error": "下载目录不存在"}), 404
 
         try:
-            target_dir = safe_join(download_dir, dir_name)
+            target_dir = _resolve_album_subdir(download_dir, dir_name)
         except UnsafePathError:
             return err("非法路径", status=403)
 
-        try:
-            file_path = safe_join(target_dir, filename)
-        except UnsafePathError:
+        file_path = normalize_under(target_dir, filename)
+        if not file_path:
             return err("非法路径", status=403)
+
+        ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
+        if ext not in _ALLOWED_IMAGE_EXTS:
+            return err("仅允许读取图片文件", status=403)
 
         if not os.path.isfile(file_path):
             return err("文件不存在", status=404)
 
-        ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else 'webp'
         mime_map = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
                     'png': 'image/png', 'webp': 'image/webp',
                     'gif': 'image/gif', 'bmp': 'image/bmp'}

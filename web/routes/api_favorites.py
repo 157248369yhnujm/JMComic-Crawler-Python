@@ -119,11 +119,16 @@ def logout():
 @favorites_bp.route('/api/favorites', methods=['GET'])
 def get_favorites():
     try:
+        page_num = int(request.args.get('page', '1'))
+        if page_num < 1:
+            raise ValueError
+    except ValueError:
+        return jsonify({"success": False, "code": "INVALID_QUERY", "error": "收藏夹页码无效"}), 400
+    try:
         client, username = get_auth_client()
         if client is None:
             return jsonify({"success": False, "error": "请先登录"})
 
-        page_num = int(request.args.get('page', '1'))
         order_by = request.args.get('order_by', 'mr')
         folder_id = request.args.get('folder_id', '0')
 
@@ -139,7 +144,8 @@ def get_favorites():
                                 "error": "上游暂时未接受当前会话，请重试。持续失败时可退出后重新登录。"})
             page = _read_with_auth_retry(lambda: refreshed.favorite_folder(**options))
 
-        data = serialize_favorites_page(page)
+        data = serialize_favorites_page(page, requested_page=page_num)
+        data['current_page'] = page_num
         return jsonify({"success": True, "data": data})
 
     except Exception as error:
@@ -153,7 +159,7 @@ def _favorite_result(album_id, wanted=None):
     try:
         aid = parse_id(album_id)
     except ValueError:
-        return jsonify({"success": False, "error": "无效的作品编号"})
+        return jsonify({"success": False, "code": "INVALID_ID", "error": "无效的作品编号"}), 400
     try:
         client, username = get_auth_client()
         if client is None:
@@ -164,7 +170,17 @@ def _favorite_result(album_id, wanted=None):
         with lock:
             if jm_client_manager.get_auth_username() != username:
                 return jsonify({"success": False, "error": "登录状态已变化，请重试"})
-            current = _read_with_auth_retry(lambda: client.is_album_favorited(aid))
+            try:
+                current = _read_with_auth_retry(lambda: client.is_album_favorited(aid))
+            except Exception as error:
+                if not _auth_rejected(error):
+                    raise
+                refreshed = jm_client_manager.refresh_auth_client(client, username)
+                if refreshed is None:
+                    return jsonify({"success": False, "code": "AUTH_REJECTED",
+                                    "error": "上游暂时未接受当前会话，请重试。持续失败时可退出后重新登录。"})
+                client = refreshed
+                current = _read_with_auth_retry(lambda: client.is_album_favorited(aid))
             if wanted is not None and current != wanted:
                 body = request.get_json(silent=True)
                 folder = body.get('folder_id', '0') if isinstance(body, dict) else '0'

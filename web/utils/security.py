@@ -18,15 +18,18 @@ def safe_join(base: str, *parts: Union[str, os.PathLike]) -> str:
     if not base:
         raise UnsafePathError("base 路径为空")
 
-    base_real = os.path.realpath(base)
-    candidate = os.path.realpath(os.path.join(base_real, *map(str, parts)))
+    str_parts = [os.fspath(p) for p in parts]
+    if any(not isinstance(p, str) or "\x00" in p for p in str_parts) or "\x00" in str(base):
+        raise UnsafePathError("路径包含非法空字节")
 
     try:
+        base_real = os.path.realpath(base)
+        candidate = os.path.realpath(os.path.join(base_real, *str_parts))
         common = os.path.commonpath([base_real, candidate])
-    except ValueError as e:
+    except (ValueError, TypeError, OSError) as e:
         raise UnsafePathError(f"路径解析失败: {e}") from e
 
-    if common != base_real:
+    if common != base_real or (str_parts and candidate == base_real):
         raise UnsafePathError("路径超出允许范围")
     return candidate
 

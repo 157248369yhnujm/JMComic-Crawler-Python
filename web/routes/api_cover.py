@@ -12,11 +12,15 @@ from collections import OrderedDict
 from contextlib import contextmanager
 import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlsplit
 from flask import Blueprint, request, jsonify, send_file, make_response, current_app
 
 from cache_files import atomic_cache_write, schedule_cache_sweep
 from jmcomic.jm_client_impl import retry_after_seconds
+from utils.responses import err
+from utils.security import normalize_under, safe_join, UnsafePathError
 from utils.upstream import parse_id, source_error
+from zip_cache import borrow_archive
 
 cover_bp = Blueprint('cover', __name__)
 _log = logging.getLogger('web.api_cover')
@@ -29,7 +33,8 @@ _BATCH_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix='cover-ba
 # --------- 解析结果 LRU：避免每 aid 重复走 2 次 JM API ---------
 _RESOLVE_CACHE_MAX = 4096
 _resolve_cache_lock = threading.Lock()
-_resolve_cache: "OrderedDict[str, tuple[str, str] | None]" = OrderedDict()
+_resolve_cache: "OrderedDict[str, tuple[str, str | None] | None]" = OrderedDict()
+_RESOLVE_MISS = object()
 
 
 def _resolve_cache_put(aid: str, result) -> None:
@@ -41,9 +46,15 @@ def _resolve_cache_put(aid: str, result) -> None:
 
 
 def _resolve_cache_get(aid: str):
+    """兼容查询接口：命中值或 None（若需区分未命中与负缓存，用 _resolve_cache_lookup）。"""
+    val = _resolve_cache_lookup(aid)
+    return None if val is _RESOLVE_MISS else val
+
+
+def _resolve_cache_lookup(aid: str):
     with _resolve_cache_lock:
         if aid not in _resolve_cache:
-            return None
+            return _RESOLVE_MISS
         _resolve_cache.move_to_end(aid)
         return _resolve_cache[aid]
 
@@ -62,7 +73,8 @@ _RESOLVE_DISK_TTL_SECONDS = 24 * 3600
 
 
 def _resolve_disk_path(aid: str) -> str:
-    return os.path.join(_RESOLVE_DISK_DIR, f'{aid}.json')
+    clean_aid = parse_id(aid)
+    return safe_join(_RESOLVE_DISK_DIR, f'{clean_aid}.json')
 
 
 def _resolve_disk_get(aid: str):
@@ -82,7 +94,7 @@ def _resolve_disk_get(aid: str):
         if data.get('img_url'):
             return ('hit', (data['img_url'], data.get('scramble_id', '')))
         return ('miss', None)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, json.JSONDecodeError):
         return ('miss', None)
 
 
@@ -90,6 +102,7 @@ def _resolve_disk_put(aid: str, result) -> None:
     """原子写: tmp + os.replace。失败也落盘(None),避免反复打 API。
     落盘时记录 cached_at，供 TTL 过期后重新解析。"""
     try:
+        path = _resolve_disk_path(aid)
         os.makedirs(_RESOLVE_DISK_DIR, exist_ok=True)
         if result is None:
             payload = {'null': True}
@@ -97,77 +110,76 @@ def _resolve_disk_put(aid: str, result) -> None:
             img_url, scramble_id = result
             payload = {'img_url': img_url, 'scramble_id': scramble_id}
         payload['cached_at'] = int(time.time())
-        path = _resolve_disk_path(aid)
         atomic_cache_write(path, json.dumps(payload).encode('utf-8'))
-    except OSError:
+    except (OSError, ValueError):
         pass  # 磁盘写失败不影响主流程
 
 
 def _resolve_cache_drop(aid: str) -> None:
     """删除某 aid 的解析缓存（内存 LRU + 磁盘 JSON）。
     用于封面下载失败时让下次请求重新解析，避免坏 URL 被永久缓存。"""
-    with _resolve_cache_lock:
-        _resolve_cache.pop(aid, None)
     try:
-        os.remove(_resolve_disk_path(aid))
-    except OSError:
+        clean_aid = parse_id(aid)
+    except ValueError:
+        clean_aid = str(aid)
+    with _resolve_cache_lock:
+        _resolve_cache.pop(clean_aid, None)
+        _resolve_cache.pop(str(aid), None)
+    try:
+        os.remove(_resolve_disk_path(clean_aid))
+    except (OSError, ValueError):
         pass
 
 
 def _resolve_cached(aid: str):
-    """查询解析缓存：内存 LRU → 磁盘 JSON（回填 LRU）。未命中返回 None。
-
-    命中值可能是 (img_url, scramble_id) 元组或 None（解析失败也缓存，
-    避免反复试探不存在的 aid）。
-    """
-    cached = _resolve_cache_get(aid)
-    if cached is not None:
-        return cached
+    """查询解析缓存：内存 LRU → 磁盘 JSON（回填 LRU）。
+    返回 ('hit', val_or_None) 或 ('miss', None)，可区分负缓存与未命中。"""
+    cached = _resolve_cache_lookup(aid)
+    if cached is not _RESOLVE_MISS:
+        return ('hit', cached)
     status, val = _resolve_disk_get(aid)
     if status == 'hit':
         _resolve_cache_put(aid, val)  # 回填内存 LRU
-        return val
-    return None
+        return ('hit', val)
+    return ('miss', None)
 
 
-# --------- 本地封面 exist 内存映射：避免每请求 stat 风暴 ---------
+# --------- 本地封面 exist 短 TTL 内存映射：避免每请求 stat 风暴 ---------
 _COVER_EXISTS_CACHE_MAX = 8192
+_COVER_EXISTS_TTL = 5.0
 _cover_exists_lock = threading.Lock()
-_cover_exists_cache: "dict[str, tuple[int, int]]" = {}  # aid -> (mtime, size)
+_cover_exists_cache: "dict[str, tuple[bool, float]]" = {}
 
 
-def _cover_exists_clear() -> None:
+def _cover_exists_clear(cache_path: str | None = None) -> None:
     with _cover_exists_lock:
-        _cover_exists_cache.clear()
+        if cache_path is None:
+            _cover_exists_cache.clear()
+        else:
+            _cover_exists_cache.pop(cache_path, None)
 
 
 def _cover_exists_from_path(cache_path: str) -> bool:
-    """stat 一次后写入内存映射；命中/过期自动维护。
+    """带短 TTL 的文件存在性探测，减少批量封面查询的 stat 次数。"""
+    now = time.monotonic()
+    with _cover_exists_lock:
+        hit = _cover_exists_cache.get(cache_path)
+        if hit is not None and now - hit[1] < _COVER_EXISTS_TTL:
+            return hit[0]
 
-    内存 key 用完整路径而非 aid：同一 aid 可能同时存在本地封面缓存
-    (cover_cache/local/<aid>.png) 与在线封面 PNG 缓存 (cover_cache/<md5>.png)，
-    两者 stat 结果不同，若共用 aid 作 key 会互相污染映射。
-    """
     try:
         st = os.stat(cache_path)
+        exists = st.st_size > 0
     except OSError:
-        with _cover_exists_lock:
-            _cover_exists_cache.pop(cache_path, None)
-        return False
-    if st.st_size <= 0:
-        with _cover_exists_lock:
-            _cover_exists_cache.pop(cache_path, None)
-        return False
-    sig = (int(st.st_mtime), st.st_size)
+        exists = False
+
     with _cover_exists_lock:
-        prev = _cover_exists_cache.get(cache_path)
-        if prev != sig:
-            _cover_exists_cache[cache_path] = sig
-            if len(_cover_exists_cache) > _COVER_EXISTS_CACHE_MAX:
-                excess = len(_cover_exists_cache) - _COVER_EXISTS_CACHE_MAX
-                for _ in range(excess):
-                    _cover_exists_cache.pop(next(iter(_cover_exists_cache)), None)
-    return True
+        _cover_exists_cache[cache_path] = (exists, now)
+        if len(_cover_exists_cache) > _COVER_EXISTS_CACHE_MAX:
+            excess = len(_cover_exists_cache) - _COVER_EXISTS_CACHE_MAX
+            for _ in range(excess):
+                _cover_exists_cache.pop(next(iter(_cover_exists_cache)), None)
+    return exists
 
 
 def _online_cover_cache_path(album_id: str) -> str:
@@ -200,16 +212,23 @@ def get_cover_url(album_id):
 
     仅供调试/外部使用；页面加载走 /api/batch-covers + /api/cover-img。
     """
-    from jmcomic.jm_toolkit import JmcomicText
-    cover_url = JmcomicText.get_album_cover_url(album_id)
-    return jsonify({
-        "success": True,
-        "data": {
-            "cover_url": cover_url,
-            "album_id": str(album_id),
-            "is_scrambled": False,  # 官方封面直链，非混淆图，无需解扰
-        }
-    })
+    try:
+        aid = parse_id(album_id)
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    try:
+        from jmcomic.jm_toolkit import JmcomicText
+        cover_url = JmcomicText.get_album_cover_url(aid)
+        return jsonify({
+            "success": True,
+            "data": {
+                "cover_url": cover_url,
+                "album_id": aid,
+                "is_scrambled": False,  # 官方封面直链，非混淆图，无需解扰
+            }
+        })
+    except Exception as e:
+        return err(f'无法生成封面链接: {e}', 500)
 
 
 def _resolve_one_cover(album_id):
@@ -222,9 +241,11 @@ def _resolve_one_cover(album_id):
     解析缓存两层：进程内 LRU（快）+ 磁盘 JSON（重启后不丢，24h TTL）。
     返回 (aid, img_url, scramble_id)；scramble_id 为 None 表示无需解扰。
     """
-    aid = str(album_id)
-    val = _resolve_cached(aid)
-    if val is not None:
+    aid = parse_id(album_id)
+    status, val = _resolve_cached(aid)
+    if status == 'hit':
+        if val is None:
+            return aid, None, None
         return aid, val[0], val[1]
 
     # 直链模式：零 JM API、零解扰
@@ -242,9 +263,9 @@ def _resolve_one_cover_legacy(album_id):
     直链下载失败时兜底（photos 路径偶发比直链更可用）。解析结果同样写缓存，
     24h TTL 过期后重新解析。
     """
-    aid = str(album_id)
-    val = _resolve_cached(aid)
-    if val is not None:
+    aid = parse_id(album_id)
+    status, val = _resolve_cached(aid)
+    if status == 'hit':
         if val is None:
             return aid, None, None
         return aid, val[0], val[1]
@@ -284,6 +305,22 @@ def _resolve_one_cover_legacy(album_id):
     return aid, img_url, scramble_id
 
 
+def _extract_photo_descramble_target(img_url: str, fallback_aid: str) -> tuple[str, str]:
+    """从 /media/photos/{photo_id}/{img_name} URL 提取真实解扰用的 (photo_id, img_name_no_ext)。"""
+    try:
+        path = urlsplit(img_url).path.strip('/')
+        parts = path.split('/')
+        if len(parts) >= 2 and parts[-3:-2] == ['photos']:
+            pid = parse_id(parts[-2])
+            fname = parts[-1]
+            fname_no_ext = fname.rsplit('.', 1)[0] if '.' in fname else fname
+            if fname_no_ext:
+                return pid, fname_no_ext
+    except ValueError:
+        pass
+    return fallback_aid, '00001'
+
+
 @cover_bp.route('/api/batch-covers', methods=['POST'])
 def batch_cover_urls():
     """批量获取封面 URL（不解扰，快速）。
@@ -294,8 +331,27 @@ def batch_cover_urls():
       - 并发上限 8
     """
     t0 = time.time()
-    body = request.get_json(silent=True) or {}
-    album_ids = [str(a) for a in (body.get('ids') or [])][:100]
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return err('请求体必须是 JSON 对象', 400, 'INVALID_QUERY')
+    raw_ids = body.get('ids')
+    if raw_ids is None:
+        raw_ids = []
+    if not isinstance(raw_ids, list):
+        return err('ids 必须是数组', 400, 'INVALID_QUERY')
+
+    album_ids = []
+    seen = set()
+    for raw in raw_ids[:100]:
+        try:
+            clean = parse_id(raw)
+        except ValueError:
+            continue
+        if clean not in seen:
+            seen.add(clean)
+            album_ids.append(clean)
 
     if not album_ids:
         return jsonify({"success": True, "data": {"covers": {}}})
@@ -310,7 +366,6 @@ def batch_cover_urls():
         from routes.api_local import _get_local_cover_cache_path
         for aid in album_ids:
             cache_path = _get_local_cover_cache_path(aid)
-            # 单次 stat + 内存映射：避免双重 exists/getsize
             if _cover_exists_from_path(cache_path):
                 covers[aid] = f"/api/local/cover/{aid}"
                 continue
@@ -339,7 +394,6 @@ def batch_cover_urls():
     elapsed_ms = int((time.time() - t0) * 1000)
     local_hits = sum(1 for v in covers.values() if v and v.startswith('/api/local/'))
     proxy_hits = sum(1 for v in covers.values() if v and v.startswith('/api/cover-img/'))
-    import logging
     logging.getLogger('web.api_cover').debug(
         f'[batch-covers] ids={len(album_ids)} '
         f'local_cache={local_hits} pending_resolved={proxy_hits} '
@@ -354,6 +408,10 @@ def get_cover_image(album_id):
     """获取解扰后的封面图片，结果会被缓存到 cover_cache 目录。
 
     解析结果走 _resolve_cache LRU（同进程内 batch-covers 已解析过的 aid 不再走 JM API）。"""
+    try:
+        album_id = parse_id(album_id)
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
     try:
         # COVER_CACHE_DIR 在 create_app 启动时已 mkdir；这里节省每次请求的 syscall
         cache_path = _online_cover_cache_path(album_id)
@@ -372,7 +430,7 @@ def get_cover_image(album_id):
 
         _aid, img_url, scramble_id = _resolve_one_cover(album_id)
         if not img_url:
-            return jsonify({"success": False, "error": "封面解析失败"}), 500
+            return jsonify({"success": False, "error": "封面解析失败"}), 502
 
         img_data = _download_image(img_url)
         if not img_data and scramble_id is None:
@@ -385,16 +443,18 @@ def get_cover_image(album_id):
             # 下载失败：清除该 aid 的解析缓存，避免随机/失效 CDN 域名被永久钉死，
             # 下次请求会重新解析（可能换到可用域名）
             _resolve_cache_drop(album_id)
-            return jsonify({"success": False, "error": "下载封面失败"}), 500
+            return jsonify({"success": False, "error": "下载封面失败"}), 502
 
         if scramble_id:
-            descrambled = _descramble_image(img_data, scramble_id, album_id)
+            entity_id, img_name_no_ext = _extract_photo_descramble_target(img_url, album_id)
+            descrambled = _descramble_image(img_data, scramble_id, entity_id, img_name_no_ext)
         else:
             # 直链封面无需解扰，转码为 PNG 与既有缓存格式保持一致
             descrambled = _to_png_bytes(img_data)
 
         try:
             atomic_cache_write(cache_path, descrambled)
+            _cover_exists_clear(cache_path)
             schedule_cache_sweep(COVER_CACHE_DIR)
             mtime = os.path.getmtime(cache_path)
         except OSError as error:
@@ -406,9 +466,7 @@ def get_cover_image(album_id):
         resp.headers['ETag'] = hashlib.md5(f'cover_{album_id}|{mtime}'.encode()).hexdigest()
         return resp
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"success": False, "error": str(e)}), 500
+        return source_error(_log, '封面', album_id, e)
 
 
 # 共享图片下载 postman：curl_cffi session（TLS 指纹伪装），按代理配置复用
@@ -490,7 +548,6 @@ def _download_image(url: str, retries: int = 1):
                 time.sleep(delay)
     except Exception as error:
         reason = type(error).__name__
-    from urllib.parse import urlsplit
     _log.warning('CDN 图片读取失败 (%s): %s', urlsplit(url).hostname, reason)
     return None
 
@@ -575,19 +632,11 @@ def get_view_image(photo_id, page_index):
 
 def _try_serve_local_image(album, photo, photo_id, img_name, page_index):
     """尝试从本地文件或 ZIP 提供图片。成功返回 Flask response，失败返回 None。"""
-    import os as _os
-    import io as _io
-    import zipfile as _zf
+    from routes.api_local import _find_album_dir, _find_zip_for_album
 
-    album_title = getattr(album, 'name', '') or getattr(album, 'title', '') or ''
-    album_id = str(getattr(album, 'album_id', ''))
-
-    from option_builder import load_settings
-    from config import SETTINGS_FILE
-    settings = load_settings(SETTINGS_FILE)
-    download_dir = settings.get('download_dir', '')
-
-    if not download_dir or not _os.path.isdir(download_dir):
+    album_title = (getattr(album, 'name', '') or getattr(album, 'title', '') or '').strip()
+    album_id = str(getattr(album, 'album_id', '') or '').strip()
+    if not album_title and not album_id:
         return None
 
     ep_sort = '000'
@@ -599,61 +648,30 @@ def _try_serve_local_image(album, photo, photo_id, img_name, page_index):
                           else ep.get('sort', '0') or '0').zfill(3)
             break
 
-    album_dir = None
-    candidate = _os.path.join(download_dir, album_title)
-    if _os.path.isdir(candidate):
-        album_dir = candidate
-    else:
-        try:
-            for entry in _os.listdir(download_dir):
-                entry_path = _os.path.join(download_dir, entry)
-                if not _os.path.isdir(entry_path) or entry == 'zip':
-                    continue
-                if entry == album_title or album_title in entry or entry in album_title:
-                    album_dir = entry_path
-                    break
-        except OSError:
-            pass
-
     ext = img_name.rsplit('.', 1)[-1].lower() if '.' in img_name else 'webp'
     mime_map = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
                 'png': 'image/png', 'webp': 'image/webp',
                 'gif': 'image/gif', 'bmp': 'image/bmp'}
 
+    album_dir = _find_album_dir(album_title, album_id or None)
     if album_dir:
         local_filename = f'{ep_sort}_{img_name}'
-        local_path = _os.path.join(album_dir, local_filename)
-        if _os.path.isfile(local_path):
+        local_path = normalize_under(album_dir, local_filename)
+        if local_path and os.path.isfile(local_path):
             return send_file(local_path, mimetype=mime_map.get(ext, 'image/png'))
 
-    zip_dir = _os.path.join(download_dir, 'zip')
-    if _os.path.isdir(zip_dir):
-        zip_path = None
-        safe_title = album_title.replace('/', '_').replace('\\', '_').replace(':', '_') \
-                                .replace('*', '_').replace('?', '_').replace('"', '_') \
-                                .replace('<', '_').replace('>', '_').replace('|', '_')
-        exact_path = _os.path.join(zip_dir, f'[JM{album_id}] {safe_title}.zip')
-        if _os.path.isfile(exact_path):
-            zip_path = exact_path
-        else:
-            prefix = f'[JM{album_id}]'
-            try:
-                for entry in _os.listdir(zip_dir):
-                    if entry.startswith(prefix) and entry.endswith('.zip'):
-                        zip_path = _os.path.join(zip_dir, entry)
-                        break
-            except OSError:
-                pass
-
-        if zip_path and _os.path.isfile(zip_path):
-            try:
-                with _zf.ZipFile(zip_path, 'r') as zf:
-                    zip_filename = f'{ep_sort}_{img_name}'
-                    if zip_filename in zf.namelist():
-                        data = zf.read(zip_filename)
-                        return send_file(_io.BytesIO(data),
-                                         mimetype=mime_map.get(ext, 'image/png'))
-            except Exception:
-                pass
+    if album_id:
+        zip_path = _find_zip_for_album(album_id, album_title)
+        if zip_path and os.path.isfile(zip_path):
+            with borrow_archive(zip_path) as zf:
+                if zf is not None:
+                    try:
+                        zip_filename = f'{ep_sort}_{img_name}'
+                        if zip_filename in zf.namelist():
+                            data = zf.read(zip_filename)
+                            return send_file(io.BytesIO(data),
+                                             mimetype=mime_map.get(ext, 'image/png'))
+                    except Exception:
+                        pass
 
     return None

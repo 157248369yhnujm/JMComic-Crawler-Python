@@ -5,6 +5,8 @@ import types
 import logging
 
 from services import jm_client_manager
+from utils.responses import err
+from utils.serialize import serialize_search_page
 from utils.upstream import source_error
 
 ranking_bp = Blueprint('ranking', __name__)
@@ -64,32 +66,9 @@ def get_client():
     return client
 
 
-def serialize_page(page):
+def serialize_page(page, requested_page: int = 1):
     """将分页结果序列化"""
-    items = []
-    if page is None:
-        return {"items": [], "total": 0, "page_count": 0, "current_page": 1}
-
-    for content_item in getattr(page, 'content', []):
-        if isinstance(content_item, (list, tuple)) and len(content_item) >= 2:
-            album_id, info = content_item[0], content_item[1]
-            if isinstance(info, dict):
-                items.append({
-                    "album_id": str(album_id),
-                    "name": info.get('name', ''),
-                    "author": info.get('author', ''),
-                    "tags": info.get('tags', []),
-                    "views": info.get('views', ''),
-                    "likes": info.get('likes', ''),
-                    "page_count": info.get('pages', 0) or info.get('total_pages', 0)
-                })
-
-    return {
-        "items": items,
-        "total": getattr(page, 'total', 0),
-        "page_count": getattr(page, 'page_count', 0) or 1,
-        "current_page": getattr(page, 'page', 1) or 1
-    }
+    return serialize_search_page(page, requested_page=requested_page)
 
 
 # 排行榜类型 → (time, order_by) 映射
@@ -112,12 +91,17 @@ def get_ranking(rank_type):
     """
     try:
         page_num = int(request.args.get('page', '1'))
+        if page_num < 1:
+            raise ValueError
+    except ValueError:
+        return err('排行榜页码无效', 400, 'INVALID_QUERY')
+
+    config = RANKING_CONFIG.get(rank_type)
+    if config is None:
+        return err(f"不支持的排行榜类型: {rank_type}", 400, 'INVALID_QUERY')
+
+    try:
         category = request.args.get('category', '0')
-
-        config = RANKING_CONFIG.get(rank_type)
-        if config is None:
-            return jsonify({"success": False, "error": f"不支持的排行榜类型: {rank_type}"})
-
         time_val, order_by, label = config
 
         client = get_client()
@@ -127,7 +111,7 @@ def get_ranking(rank_type):
             category=category,
             order_by=order_by,
         )
-        data = serialize_page(page)
+        data = serialize_page(page, requested_page=page_num)
         data['current_page'] = page_num
         data['rank_type'] = rank_type
 
@@ -141,6 +125,11 @@ def get_categories():
     """分类浏览"""
     try:
         page_num = int(request.args.get('page', '1'))
+        if page_num < 1:
+            raise ValueError
+    except ValueError:
+        return err('分类页码无效', 400, 'INVALID_QUERY')
+    try:
         time_range = request.args.get('time', 'a')
         category = request.args.get('category', '0')
         order_by = request.args.get('order', 'mv')
@@ -158,9 +147,9 @@ def get_categories():
             kwargs['sub_category'] = sub_category
 
         page = client.categories_filter(**kwargs)
-        data = serialize_page(page)
+        data = serialize_page(page, requested_page=page_num)
         data['current_page'] = page_num
 
         return jsonify({"success": True, "data": data})
     except Exception as e:
-        return jsonify({"success": False, "error": f"获取分类失败: {str(e)}"})
+        return source_error(_log, '分类', category, e)

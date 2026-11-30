@@ -120,8 +120,12 @@ def create_app():
         if not library.integrity_check():
             library.close()
             library = None
+            import db as _db_mod
+            _db_mod._db_instance = None
     except sqlite3.Error as error:
         _log.error('书架数据库无法打开: %s', type(error).__name__)
+        import db as _db_mod
+        _db_mod._db_instance = None
     app.config['library_db'] = library
     app.config['library_unavailable'] = library is None
 
@@ -206,7 +210,12 @@ def create_app():
         except ValueError:
             return jsonify({"error": "Invalid album or chapter ID"}), 400
         try:
-            cached = library.get_photo_cache(photo_id) if library else None
+            cached = None
+            if library is not None:
+                try:
+                    cached = library.get_photo_cache(photo_id)
+                except Exception as cache_err:
+                    _log.warning('章节 %s 缓存读取失败: %s', photo_id, type(cache_err).__name__)
             if cached and cached.get('num_pages', 0) > 0:
                 return jsonify({"numPages": cached['num_pages'], "bookmarks": []})
 
@@ -222,7 +231,10 @@ def create_app():
             if not num_pages:
                 return jsonify({'error': '章节没有可用页面'}), 404
             if library is not None:
-                library.set_photo_cache(photo_id, album_id, num_pages)
+                try:
+                    library.set_photo_cache(photo_id, album_id, num_pages)
+                except Exception as cache_err:
+                    _log.warning('章节 %s 缓存写入失败: %s', photo_id, type(cache_err).__name__)
             return jsonify({"numPages": num_pages, "bookmarks": []})
         except Exception as e:
             return source_error(_log, '线上章节', photo_id, e)
@@ -240,9 +252,11 @@ def _print_lan_info(port):
     try:
         hostname = socket.gethostname()
         ips = []
+        seen = set()
         for info in socket.getaddrinfo(hostname, None):
             ip = info[4][0]
-            if ':' not in ip and ip != '127.0.0.1':
+            if ':' not in ip and not ip.startswith('127.') and ip not in seen:
+                seen.add(ip)
                 ips.append(ip)
         if ips:
             return ', '.join(ips[:3])

@@ -75,26 +75,113 @@ def update_settings(settings_file: str, updates: dict) -> dict:
     return current
 
 
+ALLOWED_CLIENT_IMPLS = {'api', 'html'}
+ALLOWED_IMAGE_SUFFIXES = {'', '.jpg', '.jpeg', '.png', '.webp', '.gif'}
+PROXY_SCHEMES = ('http://', 'https://', 'socks4://', 'socks5://', 'socks5h://')
+
+
+def validate_settings_updates(updates: dict) -> dict:
+    """校验并规范化设置更新字典，拒绝非法键、错误类型或越界值。"""
+    from config import DEFAULT_SETTINGS
+
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError('请提供要更新的设置')
+
+    unknown = [k for k in updates if k not in DEFAULT_SETTINGS]
+    if unknown:
+        raise ValueError(f'包含未知的设置项: {", ".join(map(str, unknown[:5]))}')
+
+    clean: dict = {}
+    int_bounds = {
+        'thread_count_image': (1, 100),
+        'thread_count_photo': (1, 50),
+        'retry_times': (0, 20),
+        'max_parallel_downloads': (1, 20),
+    }
+    bool_keys = {'zip_enabled', 'zip_delete_after', 'dedup_similar'}
+    str_keys = {'download_dir', 'proxy', 'jm_username', 'jm_password'}
+
+    for key, val in updates.items():
+        if key in int_bounds:
+            lo, hi = int_bounds[key]
+            if isinstance(val, bool) or not isinstance(val, int):
+                if isinstance(val, str) and val.strip().isdigit():
+                    val = int(val.strip())
+                else:
+                    raise ValueError(f'{key} 必须是整数')
+            if val < lo or val > hi:
+                raise ValueError(f'{key} 必须在 {lo}~{hi} 之间')
+            clean[key] = val
+        elif key in bool_keys:
+            if not isinstance(val, bool):
+                raise ValueError(f'{key} 必须是布尔值')
+            clean[key] = val
+        elif key == 'client_impl':
+            if not isinstance(val, str) or val not in ALLOWED_CLIENT_IMPLS:
+                raise ValueError('client_impl 仅支持 api 或 html')
+            clean[key] = val
+        elif key == 'image_suffix':
+            if val is None or val in ('', 'null', 'None'):
+                clean[key] = None
+            elif isinstance(val, str):
+                s = val.strip().lower()
+                if s and not s.startswith('.'):
+                    s = '.' + s
+                if s not in ALLOWED_IMAGE_SUFFIXES:
+                    raise ValueError('不支持的图片转换格式')
+                clean[key] = s or None
+            else:
+                raise ValueError('image_suffix 格式无效')
+        elif key in str_keys:
+            if val is None:
+                val = ''
+            if not isinstance(val, str) or '\x00' in val or '\n' in val or '\r' in val:
+                raise ValueError(f'{key} 格式无效')
+            if key == 'proxy':
+                p = val.strip()
+                if p and p not in ('null', 'None'):
+                    if not p.lower().startswith(PROXY_SCHEMES):
+                        raise ValueError('proxy 必须以 http://、https:// 或 socks5:// 开头')
+                    clean[key] = p
+                else:
+                    clean[key] = ''
+            else:
+                clean[key] = val.strip() if key == 'download_dir' else val
+
+    return clean
+
+
+def _coerce_int(val, default: int, lo: int, hi: int) -> int:
+    try:
+        if isinstance(val, bool) or val is None or val == '':
+            return default
+        n = int(val)
+        return max(lo, min(hi, n))
+    except (TypeError, ValueError):
+        return default
+
+
 def build_option_yaml(settings: dict) -> str:
     # 默认指向项目根 downloads/JMComic（与 config.DEFAULT_SETTINGS 一致），
     # 避免缺省时回退到 Windows 风格盘符路径而在 Linux 上生成字面名为 D: 的目录
     default_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'downloads', 'JMComic')
-    download_dir = os.path.normpath(settings.get('download_dir') or default_dir)
+    raw_dir = settings.get('download_dir') or default_dir
+    download_dir = os.path.normpath(str(raw_dir))
     proxy = settings.get('proxy', '')
-    thread_image = settings.get('thread_count_image', 20)
-    thread_photo = settings.get('thread_count_photo', 3)
+    thread_image = _coerce_int(settings.get('thread_count_image', 20), 20, 1, 100)
+    thread_photo = _coerce_int(settings.get('thread_count_photo', 3), 3, 1, 50)
     image_suffix = settings.get('image_suffix', None)
     client_impl = settings.get('client_impl', 'api')
+    if client_impl not in ALLOWED_CLIENT_IMPLS:
+        client_impl = 'api'
     # web 场景默认 2 次重试：配合下面 postman timeout=10，单次 API 失败最多 ~1 分钟，
     # 避免 JM 端抖动时重试链（retry×域名轮换）拖垮多标签并发请求
-    retry_times = settings.get('retry_times', 2)
-    zip_enabled = settings.get('zip_enabled', True)
-    zip_delete_after = settings.get('zip_delete_after', False)
-    dedup_similar = settings.get('dedup_similar', False)
+    retry_times = _coerce_int(settings.get('retry_times', 2), 2, 0, 20)
+    dedup_similar = 'true' if bool(settings.get('dedup_similar', False)) else 'false'
 
     # 代理
-    if proxy and proxy not in ('null', 'None', ''):
-        proxy_line = f"      proxies: {json.dumps(proxy, ensure_ascii=False)}"
+    if isinstance(proxy, str) and proxy.strip() and proxy.strip() not in ('null', 'None'):
+        proxy_line = f"      proxies: {json.dumps(proxy.strip(), ensure_ascii=False)}"
     else:
         proxy_line = "      proxies: null"
 
@@ -102,7 +189,7 @@ def build_option_yaml(settings: dict) -> str:
     if not image_suffix or image_suffix in ('null', 'None', ''):
         suffix_line = "    suffix: null"
     else:
-        suffix_line = f"    suffix: {json.dumps(image_suffix, ensure_ascii=False)}"
+        suffix_line = f"    suffix: {json.dumps(str(image_suffix), ensure_ascii=False)}"
 
     # ZIP 由 download_manager 自己处理（更可靠），这里不再配置 jmcomic 插件
 
@@ -150,13 +237,7 @@ plugins:
     return yaml_str
 
 
-def build_option(settings: dict):
-    """创建 JmOption，自定义图片文件名确保扁平目录下不冲突"""
-    from jmcomic import create_option_by_str
-
-    yaml_str = build_option_yaml(settings)
-    option = create_option_by_str(yaml_str)
-
+def _attach_custom_image_filename(option):
     # 保存原始方法引用
     _original_decide_image_filename = option.decide_image_filename
 
@@ -164,7 +245,10 @@ def build_option(settings: dict):
         """文件名加章节序号前缀：001_00001.jpg，确保同目录下不冲突"""
         photo = getattr(image, 'from_photo', None)
         if photo:
-            pidx = str(getattr(photo, 'sort', '0') or '0').zfill(3)
+            raw_idx = getattr(photo, 'album_index', None)
+            if raw_idx is None:
+                raw_idx = getattr(photo, 'sort', '0') or '0'
+            pidx = str(raw_idx).zfill(3)
             return f'{pidx}_{_original_decide_image_filename(image)}'
         return _original_decide_image_filename(image)
 
@@ -172,41 +256,46 @@ def build_option(settings: dict):
     return option
 
 
+def build_option(settings: dict):
+    """创建 JmOption，自定义图片文件名确保扁平目录下不冲突"""
+    from jmcomic import create_option_by_str
+
+    yaml_str = build_option_yaml(settings)
+    option = create_option_by_str(yaml_str)
+    return _attach_custom_image_filename(option)
+
+
 def build_option_with_extras(settings: dict, extras: dict = None):
     """支持 extras: export_zip, export_pdf, export_long_img"""
     merged = dict(settings)
     if extras:
-        if extras.get('export_pdf'):
+        if extras.get('export_pdf') or extras.get('export_long_img'):
             merged['zip_enabled'] = False
-        elif extras.get('export_long_img'):
-            merged['zip_enabled'] = False
-
-    option = build_option(merged)
 
     if extras and extras.get('export_pdf'):
         yaml_str = build_option_yaml(merged)
         yaml_str = yaml_str.replace(
-            'after_album: []',
+            '  after_album: []',
             """  after_album:
     - plugin: img2pdf
       kwargs:
         dir_rule: Bd / Atitle
-        filename_rule: '[JM{{Aid}}] {{Atitle}}.pdf'"""
+        filename_rule: '[JM{Aid}] {Atitle}.pdf'"""
         )
         from jmcomic import create_option_by_str
-        return create_option_by_str(yaml_str)
+        return _attach_custom_image_filename(create_option_by_str(yaml_str))
 
     if extras and extras.get('export_long_img'):
         yaml_str = build_option_yaml(merged)
         yaml_str = yaml_str.replace(
-            'after_album: []',
+            '  after_album: []',
             """  after_album:
     - plugin: long_img
       kwargs:
         dir_rule: Bd / Atitle
-        filename_rule: '[JM{{Aid}}] {{Atitle}}.png'"""
+        filename_rule: '[JM{Aid}] {Atitle}.png'"""
         )
         from jmcomic import create_option_by_str
-        return create_option_by_str(yaml_str)
+        return _attach_custom_image_filename(create_option_by_str(yaml_str))
 
-    return option
+    return build_option(merged)

@@ -62,9 +62,10 @@ def serialize_search_page(page, requested_page: int = 1) -> dict:
     }
 
 
-def serialize_favorites_page(page) -> dict:
+def serialize_favorites_page(page, requested_page: int = 1) -> dict:
     """收藏夹页面：多了 folder_list 字段。"""
-    base = serialize_search_page(page, requested_page=1)
+    base = serialize_search_page(page, requested_page=requested_page)
+    base["current_page"] = requested_page
     folder_list = []
     folders = getattr(page, 'folder_list', None) if page else None
     if folders:
