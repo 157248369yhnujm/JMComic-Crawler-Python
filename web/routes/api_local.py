@@ -10,11 +10,14 @@ import zipfile
 import threading
 import traceback
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from flask import Blueprint, request, jsonify, send_file, current_app, make_response
 
 from cache_files import atomic_cache_write, schedule_cache_sweep
 from zip_cache import borrow_archive, replace_archive
+from utils.local_images import (
+    ARCHIVE_READ_ERRORS, IMAGE_SUFFIXES, archive_image_names, group_chapter_images, image_sort_key, is_image_name,
+)
 from utils.security import normalize_under, safe_join, UnsafePathError
 from utils.responses import ok, err
 from utils.upstream import parse_id, source_error
@@ -117,27 +120,32 @@ def invalidate_local_cache():
     pass
 
 
-def _scan_zip_first_image_with_timeout(zip_path, timeout=5.0):
-    """读取 ZIP namelist 找第一张图并提取返回（bytes），失败返回 None。
-
-    历史版本用 multiprocessing.Process(fork) 做超时保护，但实测每次 fork
-    整进程副本约 5s、并发时进程爆炸——正是「本地漫画多开标签页导致详情页打不开/
-    阅读器加载不出」的直接根因。本地 SSD 上 ZipFile 打开+读取为毫秒级，
-    改为进程内直接读取，坏 ZIP / 读取异常由 try/except 兜底返回 None。
-    timeout 参数保留以兼容调用方。
-    """
+def _directory_chapters(directory):
+    if not directory:
+        return {}
     try:
-        with zipfile.ZipFile(zip_path, 'r') as zf:
-            for name in sorted(zf.namelist()):
-                if '_' not in name:
-                    continue
-                ext = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
-                if ext not in ('jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'):
-                    continue
-                return zf.read(name)
-    except Exception:
-        pass
-    return None
+        with os.scandir(directory) as entries:
+            return group_chapter_images(entry.name for entry in entries
+                                        if is_image_name(entry.name) and entry.is_file(follow_symlinks=False))
+    except OSError as error:
+        _log.warning('无法读取本地章节: %s', type(error).__name__)
+        return {}
+
+
+def _archive_chapters(path):
+    if not path:
+        return {}
+    with borrow_archive(path) as archive:
+        return group_chapter_images(archive_image_names(archive)) if archive else {}
+
+
+def _zip_page(data, filename, stat, path):
+    response = make_response(send_file(io.BytesIO(data), download_name=os.path.basename(filename),
+                                       conditional=False))
+    response.headers['Cache-Control'] = 'public, max-age=86400, must-revalidate'
+    revision = f'{path}|{stat.st_ino}|{stat.st_mtime_ns}|{stat.st_size}'
+    response.set_etag(hashlib.md5(f'{revision}|{filename}'.encode()).hexdigest())
+    return response.make_conditional(request)
 
 
 def _get_download_dir():
@@ -157,10 +165,12 @@ def _find_album_dir(album_title: str, album_id=None) -> str | None:
     registered = library.get_album(str(album_id)) if library and album_id else None
     if registered:
         saved_dir = registered.get('album_dir')
-        if saved_dir and os.path.isdir(saved_dir):
+        if (saved_dir and not os.path.islink(saved_dir) and os.path.isdir(saved_dir)
+                and os.path.dirname(os.path.realpath(saved_dir)) == os.path.realpath(download_dir)
+                and os.path.basename(saved_dir) not in _RESERVED_DOWNLOAD_DIRS):
             return saved_dir
-    candidate = normalize_under(download_dir, album_title)
-    if candidate and os.path.isdir(candidate) and not (registered and registered.get("album_dir")):
+    candidate = normalize_under(download_dir, album_title) if album_title else None
+    if candidate and os.path.dirname(candidate) == os.path.realpath(download_dir) and os.path.isdir(candidate) and not (registered and registered.get("album_dir")):
         return candidate
 
     try:
@@ -198,6 +208,8 @@ def _find_zip_for_album(album_id: str, album_title: str) -> str | None:
         return None
 
     zip_dir = os.path.join(download_dir, 'zip')
+    if os.path.islink(zip_dir):
+        return None
     try:
         zip_dir_mtime = os.stat(zip_dir).st_mtime_ns if os.path.isdir(zip_dir) else 0
     except OSError:
@@ -216,14 +228,16 @@ def _find_zip_for_album(album_id: str, album_title: str) -> str | None:
                                 .replace('*', '_').replace('?', '_').replace('"', '_') \
                                 .replace('<', '_').replace('>', '_').replace('|', '_')
         exact_path = os.path.join(zip_dir, f'[JM{album_id}] {safe_title}.zip')
-        if os.path.isfile(exact_path):
+        if os.path.isfile(exact_path) and not os.path.islink(exact_path):
             zip_path = exact_path
         else:
             prefix = f'[JM{album_id}]'
             try:
                 for entry in os.listdir(zip_dir):
-                    if entry.startswith(prefix) and entry.endswith('.zip'):
-                        zip_path = os.path.join(zip_dir, entry)
+                    candidate = os.path.join(zip_dir, entry)
+                    if (entry.startswith(prefix) and entry.endswith('.zip')
+                            and not os.path.islink(candidate) and os.path.isfile(candidate)):
+                        zip_path = candidate
                         break
             except OSError as e:
                 _log.warning(f'扫描 {zip_dir} 失败: {e}')
@@ -538,43 +552,27 @@ def _list_local_albums():
 
 @local_bp.route('/api/local/check/<album_id>', methods=['GET'])
 def check_local_by_id(album_id):
-    """纯本地预检：按 album_id 查 zip 文件名，判断是否已下载。
-
-    全程零 JM API：仅靠 zip/ 下 [JM{id}].zip 前缀定位，
-    再读 zip 内文件名按 XXX_ 前缀聚合章节列表。
-    供前端"本地有则转本地阅读入口、零 API 阅读"使用。
-    目录模式（无 zip）本地无 album_id 锚点，返回 has_local=false 回退在线。
-    """
+    """Find local pages without making any upstream requests."""
     try:
-        album_id = str(album_id)
-        # 传空 title → 精确路径必 miss，直接走前缀扫描 [JM{id}]
-        zip_path = _find_zip_for_album(album_id, '')
-        if not zip_path or not os.path.isfile(zip_path):
-            return jsonify({"success": True, "data": {"has_local": False, "album_id": album_id}})
-
-        # 读 zip 内文件名，按数字前缀聚合章节（与 list_zip_images 同款逻辑，纯本地）
-        chapters = []
-        with zipfile.ZipFile(zip_path, 'r') as zf:
-            ch_set = set()
-            for f in zf.namelist():
-                if '_' in f:
-                    prefix = f.split('_')[0]
-                    if prefix.isdigit():
-                        ch_set.add(prefix)
-            chapters = sorted(ch_set)
-
-        return jsonify({
-            "success": True,
-            "data": {
-                "has_local": True,
-                "mode": "zip",
-                "album_id": album_id,
-                "chapters": chapters if chapters else ['001'],
-            }
-        })
-    except (OSError, zipfile.BadZipFile) as error:
-        _log.warning('本地 ZIP JM%s 无法读取: %s', album_id, type(error).__name__)
-        return jsonify({"success": True, "data": {"has_local": False, "album_id": album_id}})
+        album_id = parse_id(album_id)
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    library = current_app.config.get('library_db')
+    album = library.get_album(album_id) if library else None
+    title = album['title'] if album else ''
+    archive = _archive_chapters(_find_zip_for_album(album_id, title))
+    album_dir = _find_album_dir(title, album_id)
+    directory = _directory_chapters(album_dir)
+    if not archive and not directory:
+        return ok({'has_local': False, 'album_id': album_id})
+    return ok({
+        'has_local': True,
+        'album_id': album_id,
+        'mode': 'zip' if archive else 'dir',
+        'chapters': sorted(archive or directory, key=int),
+        'directory_chapters': sorted(directory, key=int),
+        'album_dir': os.path.basename(album_dir) if directory else None,
+    })
 
 
 @local_bp.route('/api/local/albums', methods=['GET'])
@@ -592,7 +590,9 @@ def get_local_albums():
             settings = load_settings(SETTINGS_FILE)
             dl_dir = settings.get('download_dir', '')
             if dl_dir:
-                db.resync_from_filesystem(dl_dir)
+                manager = current_app.config.get('download_manager')
+                with manager.publication_guard() if manager else nullcontext():
+                    db.resync_from_filesystem(dl_dir)
 
         sort_by = request.args.get('sort_by', 'updated_at')
         sort_order = request.args.get('sort_order', 'DESC')
@@ -610,9 +610,13 @@ def mark_album_read(album_id):
     album 不在库中时静默成功（可能是在线漫画/未下载的收藏），不影响书架排序。
     """
     try:
+        album_id = parse_id(album_id)
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    try:
         db = current_app.config.get('library_db')
         if not db:
-            return err('数据库未初始化', 500)
+            return err('书架数据库不可用', 503, 'LIBRARY_UNAVAILABLE')
         db.mark_album_read(album_id)
         return ok()
     except Exception as e:
@@ -625,9 +629,13 @@ def mark_album_read(album_id):
 def get_album_tags_api(album_id):
     """返回某本书的标签 + 全站标签列表（带计数），供编辑 modal 使用。"""
     try:
+        album_id = parse_id(album_id)
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    try:
         db = current_app.config.get('library_db')
         if not db:
-            return err('数据库未初始化', 500)
+            return err('书架数据库不可用', 503, 'LIBRARY_UNAVAILABLE')
         return ok(db.album_tag_info(album_id))
     except Exception as e:
         return err(str(e), 500)
@@ -637,9 +645,13 @@ def get_album_tags_api(album_id):
 def set_album_tags_api(album_id):
     """详情页编辑：全量替换手动标签（站内标签保留）。"""
     try:
+        album_id = parse_id(album_id)
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    try:
         db = current_app.config.get('library_db')
         if not db:
-            return err('数据库未初始化', 500)
+            return err('书架数据库不可用', 503, 'LIBRARY_UNAVAILABLE')
         body = request.get_json(silent=True)
         from tag_manager import validate_tags
         if not isinstance(body, dict):
@@ -659,20 +671,22 @@ def batch_album_tags():
     try:
         db = current_app.config.get('library_db')
         if not db:
-            return err('数据库未初始化', 500)
+            return err('书架数据库不可用', 503, 'LIBRARY_UNAVAILABLE')
         body = request.get_json(silent=True) or {}
         from tag_manager import validate_tags
         if not isinstance(body, dict):
             raise ValueError('需要 JSON 对象')
-        album_ids = validate_tags(body.get('album_ids', []), 'album_ids')
+        album_ids = list(dict.fromkeys(parse_id(aid) for aid in
+                                      validate_tags(body.get('album_ids', []), 'album_ids')))
         add = validate_tags(body.get('add', []), 'add')
         remove = validate_tags(body.get('remove', []), 'remove')
         if not album_ids or (not add and not remove):
             return err('参数不完整: 需要 album_ids 且 add/remove 至少一个')
-        if add:
-            db.add_tag_batch(album_ids, add)
-        if remove:
-            db.remove_tag_batch(album_ids, remove)
+        with db.transaction():
+            if add:
+                db.add_tag_batch(album_ids, add)
+            if remove:
+                db.remove_tag_batch(album_ids, remove)
         return ok({'updated': len(album_ids)})
     except ValueError as e:
         return err(str(e), 400)
@@ -684,7 +698,7 @@ def batch_album_tags():
 def manage_local_tags():
     db = current_app.config.get('library_db')
     if not db:
-        return err('数据库未初始化', 500)
+        return err('书架数据库不可用', 503, 'LIBRARY_UNAVAILABLE')
     try:
         if request.method == 'POST':
             return ok(db.update_tag_rule(request.get_json(silent=True)))
@@ -704,62 +718,75 @@ _tag_sync_state = {'running': False, 'total': 0, 'done': 0, 'failed': 0, 'curren
 
 
 def _tag_sync_worker(album_ids: list, db):
-    global _tag_sync_state
     try:
         from services import jm_client_manager
         client = jm_client_manager.get_public_client()
-        for aid in album_ids:
+        for index, aid in enumerate(album_ids):
             with _tag_sync_lock:
-                if not _tag_sync_state['running']:
-                    break
                 _tag_sync_state['current'] = aid
+            failed = False
             try:
                 album = client.get_album_detail(aid)
-                tags = getattr(album, 'tags', []) or []
-                if db:
-                    db.set_album_tags(aid, tags, 'site')
+                if album is None:
+                    raise ValueError('作品不存在')
+                with db.transaction():
+                    db.set_album_tags(aid, getattr(album, 'tags', []) or [], 'site')
                     db.set_album_metadata(aid, album)
-            except Exception:
-                _tag_sync_state['failed'] += 1
+            except Exception as error:
+                _log.warning('同步 JM%s 标签失败: %s', aid, type(error).__name__)
+                failed = True
             with _tag_sync_lock:
+                _tag_sync_state['failed'] += int(failed)
                 _tag_sync_state['done'] += 1
-            time.sleep(0.5)  # 限速，降低触发站方风控的概率
-    finally:
-        if db is not None:
-            db.close()
+            if index + 1 < len(album_ids):
+                time.sleep(0.5)
+    except Exception as error:
+        _log.warning('无法同步标签: %s', type(error).__name__)
         with _tag_sync_lock:
-            _tag_sync_state['running'] = False
+            _tag_sync_state['error'] = '无法同步标签，请重试'
+    finally:
+        try:
+            if db is not None:
+                db.close()
+        finally:
+            with _tag_sync_lock:
+                _tag_sync_state['running'] = False
+                _tag_sync_state['current'] = ''
 
 
 @local_bp.route('/api/local/tags/sync', methods=['POST'])
 def sync_album_tags():
-    """启动后台标签同步。缺省只同步无 site 标签的书；body 可传 album_ids 指定，或 force=true 全量。"""
+    """Start a background update of missing, selected, or all site tags."""
     global _tag_sync_state
+    db = current_app.config.get('library_db')
+    if not db:
+        return err('书架数据库不可用', 503, 'LIBRARY_UNAVAILABLE')
+    body = request.get_json(silent=True) if request.is_json else {}
+    if not isinstance(body, dict) or not isinstance(body.get('album_ids', []), list):
+        return err('需要 JSON 对象与 album_ids 数组', 400)
     try:
-        db = current_app.config.get('library_db')
-        if not db:
-            return err('数据库未初始化', 500)
-        body = request.get_json(silent=True) or {}
-        with _tag_sync_lock:
-            if _tag_sync_state['running']:
-                return err('标签同步正在进行中', 409)
-            album_ids = body.get('album_ids') or []
-            if album_ids:
-                album_ids = [str(a) for a in album_ids]
-            elif body.get('force'):
-                album_ids = [a['album_id'] for a in db.list_albums()]
+        album_ids = list(dict.fromkeys(parse_id(aid) for aid in body.get('album_ids', [])))
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    with _tag_sync_lock:
+        if _tag_sync_state['running']:
+            return err('标签同步正在进行中', 409)
+        if not album_ids:
+            if body.get('force'):
+                album_ids = [album['album_id'] for album in db.list_albums()]
             else:
                 album_ids = db.get_albums_missing_site_tags()
-            _tag_sync_state = {'running': True, 'total': len(album_ids),
-                               'done': 0, 'failed': 0, 'current': '', 'error': ''}
-        if not album_ids:
+        _tag_sync_state = {'running': bool(album_ids), 'total': len(album_ids),
+                           'done': 0, 'failed': 0, 'current': '', 'error': ''}
+    if album_ids:
+        try:
+            threading.Thread(target=_tag_sync_worker, args=(album_ids, db), daemon=True).start()
+        except RuntimeError:
             with _tag_sync_lock:
                 _tag_sync_state['running'] = False
-            return ok({'total': 0, 'message': '没有需要同步的书籍'})
-        threading.Thread(target=_tag_sync_worker, args=(album_ids, db), daemon=True).start()
-        return ok({'total': len(album_ids)})
-    except Exception as e:
-        return err(str(e), 500)
+                _tag_sync_state['error'] = '无法启动标签同步，请重试'
+            return err(_tag_sync_state['error'], 503)
+    return ok({'total': len(album_ids)})
 
 
 @local_bp.route('/api/local/tags/sync/status', methods=['GET'])
@@ -769,129 +796,81 @@ def tag_sync_status():
         return ok(dict(_tag_sync_state))
 
 
+def _local_album_metadata(album_id):
+    library = current_app.config.get('library_db')
+    album = library.get_album(album_id) if library else None
+    if album:
+        return album['title'], library.list_chapters(album_id)
+    return _fetch_album_meta(album_id)
+
+
+def _photo_chapter(episodes, photo_id):
+    for episode in episodes:
+        sort = str(episode['sort']).zfill(3)
+        pid = str(episode['photo_id'])
+        if pid == photo_id or (pid == sort and pid.lstrip('0') == photo_id):
+            return sort
+    return None
+
+
 @local_bp.route('/api/local/album/<album_id>', methods=['GET'])
 def get_local_album_info(album_id):
-    """获取指定 album 的本地文件信息"""
     try:
-        library = current_app.config.get('library_db')
-        album = library.get_album(album_id) if library else None
-        if album:
-            album_title, episodes = album['title'], library.list_chapters(album_id)
-        else:
-            album_title, episodes = _fetch_album_meta(album_id)
-        if not album_title:
-            return jsonify({"success": False, "error": "本子不存在"}), 404
+        album_id = parse_id(album_id)
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    try:
+        title, episodes = _local_album_metadata(album_id)
+        if not title:
+            return err('本子不存在', 404, 'NOT_FOUND')
 
-        album_dir = _find_album_dir(album_title, album_id)
-        zip_path = _find_zip_for_album(album_id, album_title)
+        album_dir = _find_album_dir(title, album_id)
+        archive = _archive_chapters(_find_zip_for_album(album_id, title))
+        directory = _directory_chapters(album_dir)
+        chapters = []
+        for episode in episodes:
+            pid, sort = episode['photo_id'], str(episode['sort']).zfill(3)
+            if pid:
+                images = directory.get(sort) or archive.get(sort, [])
+                chapters.append({'photo_id': pid, 'sort': sort, 'local_image_count': len(images),
+                                 'is_local': bool(images)})
 
-        chapter_info = []
-        # 若文件夹不存在但 ZIP 存在，预先读取 ZIP 内文件列表
-        zip_namelist = None
-        if (not album_dir or not os.path.isdir(album_dir)) and zip_path and os.path.isfile(zip_path):
-            try:
-                with zipfile.ZipFile(zip_path, 'r') as zf:
-                    zip_namelist = set(zf.namelist())
-            except Exception:
-                pass
-
-        for ep in episodes:
-            pid = ep['photo_id']
-            if not pid:
-                continue
-            ep_sort = ep['sort']
-
-            local_images = []
-            if album_dir and os.path.isdir(album_dir):
-                try:
-                    for f in sorted(os.listdir(album_dir)):
-                        if f.startswith(f'{ep_sort}_'):
-                            fpath = os.path.join(album_dir, f)
-                            if os.path.isfile(fpath):
-                                ext = f.rsplit('.', 1)[-1].lower() if '.' in f else ''
-                                if ext in ('jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'):
-                                    local_images.append(f)
-                except OSError as e:
-                    _log.warning(f'扫描 {album_dir} 失败: {e}')
-            elif zip_namelist is not None:
-                # 从 ZIP 中统计该章节图片数
-                prefix = f'{ep_sort}_'
-                local_images = [n for n in zip_namelist if n.startswith(prefix)]
-
-            chapter_info.append({
-                'photo_id': pid,
-                'sort': ep_sort,
-                'local_image_count': len(local_images),
-                'is_local': len(local_images) > 0,
-            })
-
-        total_local_images = sum(c['local_image_count'] for c in chapter_info)
-        total_chapters_local = sum(1 for c in chapter_info if c['is_local'])
-
-        return jsonify({"success": True, "data": {
-            "album_id": str(album_id),
-            "album_title": album_title,
-            "album_dir": album_dir,
-            "has_zip": zip_path is not None,
-            "total_local_images": total_local_images,
-            "total_local_chapters": total_chapters_local,
-            "total_chapters": len(chapter_info),
-            "chapters": chapter_info,
-        }})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        return ok({
+            'album_id': album_id, 'album_title': title, 'album_dir': album_dir,
+            'has_zip': bool(archive),
+            'total_local_images': sum(chapter['local_image_count'] for chapter in chapters),
+            'total_local_chapters': sum(chapter['is_local'] for chapter in chapters),
+            'total_chapters': len(chapters), 'chapters': chapters,
+        })
+    except Exception as error:
+        return source_error(_log, '本地作品详情', album_id, error)
 
 
 @local_bp.route('/api/local/photo/<album_id>/<photo_id>', methods=['GET'])
 def check_local_photo(album_id, photo_id):
-    """检查某章节的本地文件状态"""
     try:
-        album_title, episodes = _fetch_album_meta(album_id)
-        if not album_title:
-            return jsonify({"success": False, "error": "本子不存在"}), 404
+        album_id, photo_id = parse_id(album_id), parse_id(photo_id)
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    try:
+        title, episodes = _local_album_metadata(album_id)
+        sort = _photo_chapter(episodes, photo_id)
+        if sort is None:
+            title, episodes = _fetch_album_meta(album_id)
+            sort = _photo_chapter(episodes, photo_id) or '000'
+        if not title:
+            return err('本子不存在', 404, 'NOT_FOUND')
 
-        album_dir = _find_album_dir(album_title, album_id)
-        zip_path = _find_zip_for_album(album_id, album_title)
-
-        ep_sort = '000'
-        for ep in episodes:
-            if ep['photo_id'] == str(photo_id):
-                ep_sort = ep['sort']
-                break
-
-        local_images = []
-        if album_dir and os.path.isdir(album_dir):
-            try:
-                for f in sorted(os.listdir(album_dir)):
-                    if f.startswith(f'{ep_sort}_'):
-                        fpath = os.path.join(album_dir, f)
-                        if os.path.isfile(fpath):
-                            ext = f.rsplit('.', 1)[-1].lower() if '.' in f else ''
-                            if ext in ('jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'):
-                                local_images.append(f)
-            except OSError as e:
-                _log.warning(f'扫描 {album_dir} 失败: {e}')
-        elif zip_path and os.path.isfile(zip_path):
-            # 从 ZIP 中获取该章节图片列表
-            try:
-                prefix = f'{ep_sort}_'
-                with zipfile.ZipFile(zip_path, 'r') as zf:
-                    local_images = [n for n in zf.namelist() if n.startswith(prefix)]
-            except Exception:
-                pass
-
-        return jsonify({"success": True, "data": {
-            "album_id": str(album_id),
-            "photo_id": str(photo_id),
-            "ep_sort": ep_sort,
-            "local_images": local_images,
-            "has_local_files": len(local_images) > 0,
-            "local_image_count": len(local_images),
-            "has_zip": zip_path is not None,
-            "album_dir": album_dir,
-        }})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        album_dir = _find_album_dir(title, album_id)
+        zip_path = _find_zip_for_album(album_id, title)
+        images = _directory_chapters(album_dir).get(sort) or _archive_chapters(zip_path).get(sort, [])
+        return ok({
+            'album_id': album_id, 'photo_id': photo_id, 'ep_sort': sort, 'album_dir': album_dir,
+            'has_zip': bool(zip_path), 'local_images': images, 'has_local_files': bool(images),
+            'local_image_count': len(images),
+        })
+    except Exception as error:
+        return source_error(_log, '本地章节详情', album_id, error)
 
 
 @local_bp.route('/api/local/image/<album_id>/<photo_id>/<int:page_index>', methods=['GET'])
@@ -905,6 +884,35 @@ def serve_local_image(album_id, photo_id, page_index):
     except ValueError as error:
         return err(str(error), 400, 'INVALID_ID')
     try:
+        try:
+            title, episodes = _local_album_metadata(album_id)
+            sort = _photo_chapter(episodes, photo_id)
+            if sort is None and title:
+                title, episodes = _fetch_album_meta(album_id)
+                sort = _photo_chapter(episodes, photo_id)
+        except Exception as error:
+            _log.info('JM%s 本地图片元数据不可用: %s', album_id, type(error).__name__)
+            sort = None
+        if sort is not None:
+            album_dir = _find_album_dir(title, album_id)
+            candidates = _directory_chapters(album_dir).get(sort, [])
+            if page_index < len(candidates):
+                try:
+                    return send_file(os.path.join(album_dir, candidates[page_index]))
+                except OSError as error:
+                    _log.info('本地图片 JM%s 读取失败: %s', album_id, type(error).__name__)
+            zip_path = _find_zip_for_album(album_id, title)
+            if zip_path:
+                try:
+                    with borrow_archive(zip_path) as archive:
+                        if archive:
+                            candidates = group_chapter_images(archive_image_names(archive)).get(sort, [])
+                            if page_index < len(candidates):
+                                name = candidates[page_index]
+                                return _zip_page(archive.read(name), name, os.fstat(archive.fp.fileno()), zip_path)
+                except ARCHIVE_READ_ERRORS as error:
+                    _log.warning('JM%s ZIP 图片无法读取: %s', album_id, type(error).__name__)
+
         # ---- 在线图磁盘缓存快速路径 ----
         # 不依赖 album/photo 元数据即可命中，缓存命中即毫秒级返回（多标签/重启后同样快速）
         online_cache_path = _get_online_image_cache_path(photo_id, page_index)
@@ -919,76 +927,6 @@ def serve_local_image(album_id, photo_id, page_index):
                 return resp
         except OSError:
             pass
-
-        # ---- 尝试本地文件（用缓存的元数据） ----
-        album_title, episodes = _fetch_album_meta(album_id)
-        if album_title:
-            # 找到该章节的 sort 索引
-            ep_sort = '000'
-            for ep in episodes:
-                if ep['photo_id'] == str(photo_id):
-                    ep_sort = ep['sort']
-                    break
-
-            # 还需要图片文件名 — 先查本地目录能不能不调API就匹配到
-            album_dir = _find_album_dir(album_title, album_id)
-            if album_dir and os.path.isdir(album_dir):
-                try:
-                    candidates = sorted(
-                        f for f in os.listdir(album_dir)
-                        if f.startswith(f'{ep_sort}_') and os.path.splitext(f)[1].lower()
-                        in {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp'}
-                    )
-                    if candidates:
-                        first_name = candidates[0]
-                        image_path = os.path.join(album_dir, first_name)
-                        if page_index:
-                            first_number, suffix = os.path.splitext(first_name[len(ep_sort) + 1:])
-                            number = str(page_index + 1).zfill(len(first_number))
-                            image_path = os.path.join(album_dir, f'{ep_sort}_{number}{suffix}')
-                        if os.path.isfile(image_path):
-                            return send_file(image_path)
-                except OSError as error:
-                    _log.info('本地图片 JM%s 读取失败，尝试其他来源: %s', album_id, type(error).__name__)
-
-            # 检查 ZIP
-            zip_path = _find_zip_for_album(album_id, album_title)
-            if zip_path and os.path.isfile(zip_path):
-                # 读共享 ZipFile 前加锁：多标签同读同一 ZIP 时 read/namelist 串行
-                with borrow_archive(zip_path) as zf:
-                    if zf is not None:
-                        try:
-                            prefix = f'{ep_sort}_'
-                            for name in sorted(zf.namelist()):
-                                if name.startswith(prefix):
-                                    rest = name[len(prefix):]
-                                    if page_index == 0:
-                                        data = zf.read(name)
-                                        ext = rest.rsplit('.', 1)[-1].lower() if '.' in rest else 'webp'
-                                        mime_map = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
-                                                    'png': 'image/png', 'webp': 'image/webp',
-                                                    'gif': 'image/gif', 'bmp': 'image/bmp'}
-                                        resp = make_response(send_file(io.BytesIO(data), mimetype=mime_map.get(ext, 'image/png')))
-                                        resp.headers['Cache-Control'] = 'public, max-age=86400, immutable'
-                                        resp.headers['ETag'] = hashlib.md5(f'{zip_path}|{os.path.getmtime(zip_path)}|{name}'.encode()).hexdigest()
-                                        return resp
-
-                                    base_no_ext = rest.rsplit('.', 1)[0]
-                                    ext = rest.rsplit('.', 1)[-1]
-                                    target_name = str(page_index + 1).zfill(len(base_no_ext))
-                                    target_file = f'{ep_sort}_{target_name}.{ext}'
-                                    if target_file in zf.namelist():
-                                        data = zf.read(target_file)
-                                        mime_map = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
-                                                    'png': 'image/png', 'webp': 'image/webp',
-                                                    'gif': 'image/gif', 'bmp': 'image/bmp'}
-                                        resp = make_response(send_file(io.BytesIO(data), mimetype=mime_map.get(ext, 'image/png')))
-                                        resp.headers['Cache-Control'] = 'public, max-age=86400, immutable'
-                                        resp.headers['ETag'] = hashlib.md5(f'{zip_path}|{os.path.getmtime(zip_path)}|{target_file}'.encode()).hexdigest()
-                                        return resp
-                                    break
-                        except (OSError, zipfile.BadZipFile, RuntimeError) as error:
-                            _log.warning('JM%s ZIP 图片无法读取: %s', album_id, type(error).__name__)
 
         # ---- 回退：CDN 在线获取（复用共享 client + photo 详情 LRU，跳过重复建 client / JM API） ----
         photo_detail = _fetch_photo_detail_online(photo_id)
@@ -1037,94 +975,69 @@ def serve_local_image(album_id, photo_id, page_index):
 
 @local_bp.route('/api/local/cover/<album_id>', methods=['GET'])
 def serve_local_cover(album_id):
-    """优先返回本地封面图（ZIP→文件夹扫描），结果缓存到 cover_cache/local/，
-    超时/失败时不卡死，回退到在线或占位图。"""
     try:
-        download_dir = _get_download_dir()
-        if not download_dir:
-            return jsonify({"success": False, "error": "下载目录不存在"}), 404
+        album_id = parse_id(album_id)
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    cache_path = _get_local_cover_cache_path(album_id)
 
-        # 第0步：命中本地缓存则直接返回
-        cache_path = _get_local_cover_cache_path(album_id)
-        if os.path.exists(cache_path) and os.path.getsize(cache_path) > 0:
-            os.utime(cache_path, None)  # 更新访问时间，防止被清理
-            mtime = os.path.getmtime(cache_path)
-            resp = make_response(send_file(cache_path, mimetype='image/png'))
-            resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
-            resp.headers['ETag'] = hashlib.md5(f'local_{album_id}|{mtime}'.encode()).hexdigest()
-            return resp
-
-        # 第1步：检查 ZIP（最可靠，有 album_id 可精确匹配），带5秒超时
-        zip_dir = os.path.join(download_dir, 'zip')
-        if os.path.isdir(zip_dir):
-            for entry in os.listdir(zip_dir):
-                if entry.startswith(f'[JM{album_id}]') and entry.endswith('.zip'):
-                    zip_path = os.path.join(zip_dir, entry)
-                    img_data = _scan_zip_first_image_with_timeout(zip_path, timeout=5.0)
-                    if img_data:
-                        # 写入缓存后再返回
-                        atomic_cache_write(cache_path, img_data)
-                        schedule_cache_sweep(os.path.dirname(LOCAL_COVER_CACHE_DIR))
-                        mtime = os.path.getmtime(cache_path)
-                        resp = make_response(send_file(io.BytesIO(img_data), mimetype='image/png'))
-                        resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
-                        resp.headers['ETag'] = hashlib.md5(f'local_{album_id}|{mtime}'.encode()).hexdigest()
-                        return resp
-                    # 超时/失败 → 尝试下一个 ZIP 匹配或降级
-                    break
-
-        # 第2步：尝试匹配文件夹（需要 title）
-        album_title = ''
-        cached = _get_cached_album_meta(album_id)
-        if cached:
-            album_title = cached.get('title', '')
-        if not album_title:
-            if os.path.isdir(zip_dir):
-                for entry in os.listdir(zip_dir):
-                    if entry.startswith(f'[JM{album_id}]'):
-                        album_title = re.sub(r'^\[JM\d+\]\s*', '', entry)
-                        album_title = re.sub(r'\.zip$', '', album_title)
-                        break
-
-        if album_title:
-            album_dir = _find_album_dir(album_title, album_id)
-            if album_dir and os.path.isdir(album_dir):
-                for f in sorted(os.listdir(album_dir)):
-                    fpath = os.path.join(album_dir, f)
-                    if os.path.isfile(fpath):
-                        ext = f.rsplit('.', 1)[-1].lower() if '.' in f else ''
-                        if ext in ('jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'):
-                            # 顺手落盘到 cover_cache/local/<aid>.png：避免下次再 listdir + sorted
-                            # 与 _list_local_albums 预写策略一致（if not exists 先到先得）
-                            if not os.path.exists(cache_path):
-                                try:
-                                    with open(fpath, 'rb') as src:
-                                        atomic_cache_write(cache_path, src.read())
-                                except Exception:
-                                    pass
-                            mtime = os.path.getmtime(fpath)
-                            resp = make_response(send_file(fpath, mimetype={
-                                'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
-                                'png': 'image/png', 'webp': 'image/webp',
-                                'gif': 'image/gif', 'bmp': 'image/bmp',
-                            }.get(ext, 'image/png')))
-                            resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
-                            resp.headers['ETag'] = hashlib.md5(f'local_{album_id}|{mtime}'.encode()).hexdigest()
-                            return resp
-
-        # 第3步：在线回退（写入 cover_cache/local/ 的由在线接口处理）
+    def send_cached():
+        stat = os.stat(cache_path)
+        if stat.st_size <= 0:
+            raise OSError('Empty cover')
         try:
-            from routes.api_cover import get_cover_image as _online_cover
-            return _online_cover(album_id)
-        except Exception:
-            return jsonify({"success": False, "error": "无法获取封面（离线且无本地文件）"}), 404
+            os.utime(cache_path, ns=(time.time_ns(), stat.st_mtime_ns))
+        except OSError:
+            pass
+        response = send_file(cache_path, mimetype='image/png')
+        response.headers['Cache-Control'] = 'public, max-age=86400, must-revalidate'
+        return response
 
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    try:
+        return send_cached()
+    except OSError:
+        pass
+
+    library = current_app.config.get('library_db')
+    album = library.get_album(album_id) if library else None
+    cached = _get_cached_album_meta(album_id) or {}
+    title = album['title'] if album else cached.get('title', '')
+    zip_path = _find_zip_for_album(album_id, title)
+    data = None
+    if zip_path:
+        try:
+            with borrow_archive(zip_path) as archive:
+                names = archive_image_names(archive) if archive else set()
+                if names:
+                    data = archive.read(min(names, key=image_sort_key))
+        except ARCHIVE_READ_ERRORS as error:
+            _log.warning('JM%s ZIP 封面读取失败: %s', album_id, type(error).__name__)
+
+    if not data:
+        folder = _find_album_dir(title, album_id)
+        chapters = _directory_chapters(folder)
+        if chapters:
+            try:
+                with open(os.path.join(folder, chapters[min(chapters, key=int)][0]), 'rb') as image:
+                    data = image.read()
+            except OSError as error:
+                _log.info('JM%s 本地封面读取失败: %s', album_id, type(error).__name__)
+
+    if data:
+        try:
+            atomic_cache_write(cache_path, data)
+            schedule_cache_sweep(os.path.dirname(LOCAL_COVER_CACHE_DIR))
+            return send_cached()
+        except OSError:
+            return send_file(io.BytesIO(data), mimetype='image/png',
+                             etag=hashlib.sha256(data).hexdigest())
+
+    from routes.api_cover import get_cover_image
+    return get_cover_image(album_id)
 
 
 _RESERVED_DOWNLOAD_DIRS = {'zip', '.jmcomic-staging'}
-_ALLOWED_IMAGE_EXTS = {'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'}
+_ALLOWED_IMAGE_EXTS = {suffix[1:] for suffix in IMAGE_SUFFIXES}
 
 
 def _resolve_album_subdir(download_dir: str, dir_name: str) -> str:
@@ -1239,18 +1152,7 @@ def list_dir_images():
         if not os.path.isdir(target_dir):
             return err("目录不存在", status=404)
 
-        images = []
-        try:
-            for f in sorted(os.listdir(target_dir)):
-                if f.startswith(f'{chapter}_'):
-                    fpath = os.path.join(target_dir, f)
-                    if os.path.isfile(fpath):
-                        ext = f.rsplit('.', 1)[-1].lower() if '.' in f else ''
-                        if ext in _ALLOWED_IMAGE_EXTS:
-                            images.append(f)
-        except OSError as e:
-            _log.warning(f'扫描 {target_dir} 失败: {e}')
-
+        images = _directory_chapters(target_dir).get(chapter, [])
         return jsonify({"success": True, "data": {"images": images, "count": len(images)}})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
@@ -1303,84 +1205,56 @@ def serve_dir_image():
 
 @local_bp.route('/api/local/zip-images', methods=['GET'])
 def list_zip_images():
-    """
-    列出 ZIP 压缩包内所有图片文件名（按章节前缀分组）。
-    纯本地操作，无需 JM API。
-    ?album_id=<id>
-    """
     try:
-        album_id = request.args.get('album_id', '')
-        if not album_id:
-            return jsonify({"success": False, "error": "缺少 album_id"}), 400
+        album_id = parse_id(request.args.get('album_id', ''))
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    zip_path = _find_zip_for_album(album_id, '')
+    if not zip_path:
+        return err('ZIP 文件不存在', 404)
+    try:
+        with borrow_archive(zip_path) as archive:
+            if archive is None:
+                return err('ZIP 不存在或损坏', 404)
+            names = archive_image_names(archive)
+            chapters = group_chapter_images(names)
+            stat = os.fstat(archive.fp.fileno())
+    except ARCHIVE_READ_ERRORS:
+        return err('ZIP 无法读取', 404)
 
-        # 走带 TTL 缓存的 ZIP 查找，避免每次打开阅读器/切章全量 listdir zip 目录
-        zip_path = _find_zip_for_album(album_id, '')
-        if not zip_path or not os.path.isfile(zip_path):
-            return jsonify({"success": False, "error": "ZIP 文件不存在"}), 404
-
-        # 读共享 ZipFile 前加锁：多标签同读同一 ZIP 时 namelist 串行
-        with borrow_archive(zip_path) as zf:
-            if zf is None:
-                return jsonify({"success": False, "error": "ZIP 不存在或损坏"}), 404
-            all_files = sorted(zf.namelist())
-        chapters = {}
-        for f in all_files:
-            if '_' in f:
-                prefix = f.split('_')[0]
-                if prefix.isdigit():
-                    chapters.setdefault(prefix, []).append(f)
-        title = re.sub(r'^\[JM\d+\]\s*', '', os.path.basename(zip_path))
-        title = re.sub(r'\.zip$', '', title)
-        resp = make_response(jsonify({"success": True, "data": {
-            "album_title": title,
-            "chapters": {k: {"files": v, "count": len(v)} for k, v in chapters.items()},
-            "total_images": len(all_files),
-        }}))
-        resp.headers['Cache-Control'] = 'public, max-age=86400, must-revalidate'
-        resp.headers['ETag'] = hashlib.md5(f'{zip_path}|{os.path.getmtime(zip_path)}'.encode()).hexdigest()
-        return resp
-
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    title = re.sub(r'^\[JM\d+\]\s*', '', os.path.basename(zip_path))[:-4]
+    response = make_response(ok({
+        'album_title': title, 'total_images': len(names),
+        'chapters': {chapter: {'files': images, 'count': len(images)} for chapter, images in chapters.items()},
+    }))
+    response.headers['Cache-Control'] = 'public, max-age=86400, must-revalidate'
+    revision = f'{zip_path}|{stat.st_ino}|{stat.st_mtime_ns}|{stat.st_size}'
+    response.set_etag(hashlib.md5(revision.encode()).hexdigest())
+    return response.make_conditional(request)
 
 
 @local_bp.route('/api/local/zip-image', methods=['GET'])
 def serve_zip_image():
-    """
-    从 ZIP 压缩包中提取并服务单张图片（纯本地操作）。
-    ?album_id=<id>&file=<filename_in_zip>
-    """
     try:
-        album_id = request.args.get('album_id', '')
-        filename = request.args.get('file', '')
-        if not album_id or not filename:
-            return jsonify({"success": False, "error": "缺少参数"}), 400
-
-        # 走带 TTL 缓存的 ZIP 查找，避免每张图全量 listdir zip 目录
-        zip_path = _find_zip_for_album(album_id, '')
-
-        if not zip_path or not os.path.isfile(zip_path):
-            return jsonify({"success": False, "error": "ZIP 不存在"}), 404
-
-        # 读共享 ZipFile 前加锁：多标签同读同一 ZIP 时 read/namelist 串行
-        with borrow_archive(zip_path) as zf:
-            if zf is None:
-                return jsonify({"success": False, "error": "ZIP 不存在或损坏"}), 404
-            if filename not in zf.namelist():
-                return jsonify({"success": False, "error": "文件不存在"}), 404
-            data = zf.read(filename)
-
-        ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else 'webp'
-        mime_map = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
-                    'png': 'image/png', 'webp': 'image/webp',
-                    'gif': 'image/gif', 'bmp': 'image/bmp'}
-        resp = make_response(send_file(io.BytesIO(data), mimetype=mime_map.get(ext, 'image/png')))
-        resp.headers['Cache-Control'] = 'public, max-age=86400, immutable'
-        resp.headers['ETag'] = hashlib.md5(f'{zip_path}|{os.path.getmtime(zip_path)}|{filename}'.encode()).hexdigest()
-        return resp
-
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        album_id = parse_id(request.args.get('album_id', ''))
+    except ValueError as error:
+        return err(str(error), 400, 'INVALID_ID')
+    filename = request.args.get('file', '')
+    if not is_image_name(filename):
+        return err('需要图片文件名', 400)
+    zip_path = _find_zip_for_album(album_id, '')
+    if not zip_path:
+        return err('ZIP 文件不存在', 404)
+    try:
+        with borrow_archive(zip_path) as archive:
+            if archive is None:
+                return err('ZIP 不存在或损坏', 404)
+            entry = archive.getinfo(filename)
+            if entry.is_dir():
+                return err('图片不存在', 404)
+            return _zip_page(archive.read(entry), filename, os.fstat(archive.fp.fileno()), zip_path)
+    except (KeyError, *ARCHIVE_READ_ERRORS):
+        return err('ZIP 图片不存在或无法读取', 404)
 
 
 @local_bp.route('/api/local/delete', methods=['POST'])
@@ -1401,8 +1275,11 @@ def delete_local_albums():
     """
     try:
         import shutil
-        data = request.get_json()
-        if not data or 'albums' not in data:
+        db = current_app.config.get('library_db')
+        if not db or current_app.config.get('library_unavailable'):
+            return err('书架数据库不可用', 503, 'LIBRARY_UNAVAILABLE')
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or 'albums' not in data:
             return jsonify({"success": False, "error": "缺少参数"}), 400
 
         albums = data['albums']
@@ -1413,7 +1290,7 @@ def delete_local_albums():
         if not download_dir or not os.path.isdir(download_dir):
             return jsonify({"success": False, "error": "下载目录不存在"}), 404
 
-        db = current_app.config.get('library_db')
+        manager = current_app.config.get('download_manager')
         deleted_count = 0
         failed_items = []
         zip_dir = os.path.join(download_dir, 'zip')
@@ -1435,62 +1312,69 @@ def delete_local_albums():
                 failed_items.append({'item': '', 'reason': '缺少要删除的作品'})
                 continue
 
-            db_row = db.get_album(album_id) if db and album_id else None
-            if db and db_row is None and album_title and not album_id:
-                db_row = db.get_album_by_title(album_title)
-            if db_row:
-                album_id = album_id or db_row['album_id']
-                dir_path = db_row.get('album_dir')
-            else:
-                dir_path = os.path.join(download_dir, album_title) if album_title else None
+            with manager.publication_guard() if manager else nullcontext():
+                db_row = db.get_album(album_id) if db and album_id else None
+                if db and db_row is None and album_title and not album_id:
+                    db_row = db.get_album_by_title(album_title)
+                if db_row:
+                    album_id = album_id or db_row['album_id']
+                    dir_path = db_row.get('album_dir')
+                elif album_id:
+                    dir_path = _find_album_dir('', album_id)
+                else:
+                    dir_path = os.path.join(download_dir, album_title) if album_title else None
 
-            dir_ok = True
-            if dir_path:
-                candidate = os.path.abspath(dir_path)
-                normalized = normalize_under(download_dir, os.path.basename(candidate))
-                if (os.path.realpath(os.path.dirname(candidate)) != download_dir_real
-                    or not normalized or normalized == download_dir_real or os.path.islink(candidate)
-                    or os.path.basename(candidate) in ('zip', '.jmcomic-staging')):
-                    failed_items.append({'item': album_title, 'reason': '路径超出作品目录范围'})
-                    continue
-                if os.path.isdir(candidate):
-                    try:
-                        shutil.rmtree(candidate)
-                    except OSError as error:
-                        dir_ok = False
-                        failed_items.append({'item': album_title, 'reason': f'文件夹删除失败: {error}'})
+                removed = False
 
-            # 删除该 album_id 的全部 ZIP（同 id 多文件不残留）
-            zip_ok = True
-            if album_id and os.path.islink(zip_dir):
-                zip_ok = False
-                failed_items.append({'item': album_title, 'reason': 'ZIP 目录已被替换'})
-            if album_id and zip_ok and os.path.isdir(zip_dir):
-                try:
-                    for entry in os.listdir(zip_dir):
-                        if entry.startswith(f'[JM{album_id}]') and entry.endswith('.zip'):
-                            path = os.path.join(zip_dir, entry)
-                            with replace_archive(path):
-                                os.remove(path)
-                except Exception as e:
+                dir_ok = True
+                if dir_path:
+                    candidate = os.path.abspath(dir_path)
+                    normalized = normalize_under(download_dir, os.path.basename(candidate))
+                    if (os.path.realpath(os.path.dirname(candidate)) != download_dir_real
+                        or not normalized or normalized == download_dir_real or os.path.islink(candidate)
+                        or os.path.basename(candidate) in ('zip', '.jmcomic-staging')):
+                        failed_items.append({'item': album_title, 'reason': '路径超出作品目录范围'})
+                        continue
+                    if os.path.isdir(candidate):
+                        try:
+                            shutil.rmtree(candidate)
+                            removed = True
+                        except OSError as error:
+                            dir_ok = False
+                            failed_items.append({'item': album_title, 'reason': f'文件夹删除失败: {error}'})
+
+                # 删除该 album_id 的全部 ZIP（同 id 多文件不残留）
+                zip_ok = True
+                if album_id and os.path.islink(zip_dir):
                     zip_ok = False
-                    failed_items.append({'item': f'{album_title}.zip', 'reason': f'ZIP删除失败: {str(e)}'})
+                    failed_items.append({'item': album_title, 'reason': 'ZIP 目录已被替换'})
+                if album_id and zip_ok and os.path.isdir(zip_dir):
+                    try:
+                        for entry in os.listdir(zip_dir):
+                            if entry.startswith(f'[JM{album_id}]') and entry.endswith('.zip'):
+                                path = os.path.join(zip_dir, entry)
+                                with replace_archive(path):
+                                    os.remove(path)
+                                removed = True
+                    except Exception as e:
+                        zip_ok = False
+                        failed_items.append({'item': f'{album_title}.zip', 'reason': f'ZIP删除失败: {str(e)}'})
 
-            # 磁盘删除失败则保留 DB 行（避免 force 刷新后幽灵复活），失败已计入 failed_items
-            if not (dir_ok and zip_ok):
-                continue
+                # 磁盘删除失败则保留 DB 行（避免 force 刷新后幽灵复活），失败已计入 failed_items
+                if not (dir_ok and zip_ok):
+                    continue
 
-            # 清理封面/在线图缓存（尽力而为，失败不影响主流程；需在删 DB 行前查 photo_id）
-            if album_id:
-                _delete_album_caches(album_id)
-
-            # 删除 DB 记录（含全部关联表）并清内存缓存
-            if db and album_id:
-                db.delete_album(album_id)
-                with _cache_lock:
-                    _album_meta_cache.pop(str(album_id), None)
-
-            deleted_count += 1
+                # 清理封面/在线图缓存（尽力而为，失败不影响主流程；需在删 DB 行前查 photo_id）
+                if album_id:
+                    photo_ids = db.get_album_photo_ids(album_id)
+                    photo_ids.extend(row['photo_id'] for row in db.list_chapters(album_id))
+                    with db.transaction():
+                        db.delete_album(album_id)
+                        superseded = manager.remove_stale_publications(album_id) if manager else []
+                    if manager:
+                        manager.cleanup_superseded_stages(superseded)
+                    _delete_album_caches(album_id, photo_ids)
+                deleted_count += int(removed or db_row is not None)
 
         return jsonify({
             "success": True,
@@ -1505,7 +1389,7 @@ def delete_local_albums():
         return jsonify({"success": False, "error": str(e)}), 500
 
 
-def _delete_album_caches(album_id: str):
+def _delete_album_caches(album_id: str, photo_ids):
     """删除某专辑的封面/在线图缓存文件（尽力而为，失败静默，不影响删除主流程）。
 
     覆盖：cover_cache/local/<id>.png、cover_cache/_resolve/<id>.json、
@@ -1518,19 +1402,20 @@ def _delete_album_caches(album_id: str):
             os.remove(local_cover)
     except OSError:
         pass
-    # 封面解析缓存 cover_cache/_resolve/<id>.json
-    try:
-        from routes.api_cover import _resolve_disk_path
-        resolve_path = _resolve_disk_path(album_id)
-        if os.path.isfile(resolve_path):
-            os.remove(resolve_path)
-    except OSError:
-        pass
+    from routes.api_cover import _cover_exists_clear, _resolve_cache_drop
+    _resolve_cache_drop(album_id)
+    _cover_exists_clear()
+    with _cache_lock:
+        meta = _album_meta_cache.pop(album_id, None)
+        if meta:
+            photo_ids.extend(episode['photo_id'] for episode in meta['episodes'])
+    with _photo_detail_cache_lock:
+        for pid in set(photo_ids):
+            _photo_detail_cache.pop(pid, None)
+
     # 在线解扰图缓存 cover_cache/online/<photo_id>_*.png
     try:
-        db = current_app.config.get('library_db')
-        photo_ids = db.get_album_photo_ids(album_id) if db else []
-        for pid in photo_ids:
+        for pid in set(photo_ids):
             prefix = f'{pid}_'
             if os.path.isdir(ONLINE_IMG_CACHE_DIR):
                 for entry in os.listdir(ONLINE_IMG_CACHE_DIR):
