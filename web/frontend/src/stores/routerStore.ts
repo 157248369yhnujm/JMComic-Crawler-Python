@@ -203,11 +203,18 @@ function writeRoute(next: ParsedRoute, parents: string[], replace: boolean, pres
   }
 }
 
-export function navigateBackFromOverlay(fallbackHash?: string) {
+export function navigateBackFromOverlay(
+  fallbackHash?: string,
+  skipParent?: (route: ParsedRoute) => boolean,
+) {
   if (typeof window === 'undefined') return;
   const parents = readOverlayTrail().filter((hash) => hash !== currentRoute.rawHash);
   const parent = parents.pop();
   const fallback = lastRootHash !== '#home' ? lastRootHash : fallbackHash || lastRootHash;
+  if (parent && skipParent?.(parseHashRoute(parent))) {
+    writeRoute(parseHashRoute(fallbackHash || lastRootHash), [], true);
+    return;
+  }
   writeRoute(parseHashRoute(parent || fallback), parents, true);
 }
 

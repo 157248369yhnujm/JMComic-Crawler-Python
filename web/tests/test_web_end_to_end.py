@@ -127,6 +127,84 @@ class WebEndToEndTest(unittest.TestCase):
         expect(page).to_have_url(re.compile(r'#local$'))
         self.assertFalse(self.errors, self.errors)
 
+    def test_library_and_settings_errors_have_explicit_retry(self):
+        page, url = self.browser_page()
+        library_requests = 0
+
+        def unavailable(route):
+            nonlocal library_requests
+            library_requests += 1
+            route.fulfill(status=503, json={'success': False, 'error': 'fixture library unavailable'})
+
+        page.route('**/api/local/albums?*', unavailable)
+        page.goto(url + '/#local/202')
+        expect(page.get_by_role('alert')).to_contain_text('fixture library unavailable')
+        page.wait_for_timeout(300)
+        self.assertLessEqual(library_requests, 2)
+        page.unroute('**/api/local/albums?*', unavailable)
+        page.get_by_role('button', name='重试', exact=True).click()
+        expect(page.get_by_role('heading', name='ZIP Fixture')).to_be_visible()
+
+        page.route('**/api/settings', lambda route:
+                   route.fulfill(status=503, json={'success': False, 'error': 'fixture settings unavailable'}))
+        page.goto(url + '/#settings')
+        expect(page.get_by_role('alert')).to_contain_text('fixture settings unavailable')
+        page.unroute('**/api/settings')
+        page.get_by_role('button', name='重试', exact=True).click()
+        expect(page.locator('#save-settings-btn')).to_be_enabled()
+        self.assertTrue(all('503' in error for error in self.errors), self.errors)
+
+    def test_scroll_tracks_last_page_and_space_follows_reversed_axis(self):
+        folder = self.fixture.downloads / 'Directory Fixture'
+        for page_index in range(2, 9):
+            (folder / f'001_{page_index:05}.png').write_bytes(self.fixture.image)
+        page, url = self.browser_page()
+        page.add_init_script("localStorage.setItem('jmreader2_set_', JSON.stringify({vmode:'scroll'}))")
+        page.goto(url + '/#reader?dir=Directory+Fixture&aid=201&chapter=001')
+        is_reader_page_loaded(page)
+        viewport = page.locator('#vp')
+        viewport.evaluate('(el) => { el.scrollTop = el.scrollHeight; }')
+        expect(page.locator('#pg-label')).to_have_text('8 / 8')
+        viewport.evaluate('(el) => { el.scrollTop = 0; }')
+        expect(page.locator('#pg-label')).to_have_text('1 / 8')
+        page.keyboard.press('r')
+        page.keyboard.press('r')
+        expect(page.locator('.folio-reader')).to_have_class(re.compile(r'rot-180'))
+        viewport.evaluate('(el) => { el.scrollTop = 1200; }')
+        page.keyboard.press('Space')
+        page.wait_for_function("document.querySelector('#vp').scrollTop < 1100")
+        viewport.evaluate('(el) => { el.scrollTop = 0; }')
+        expect(page.locator('#pg-label')).to_have_text('8 / 8')
+        self.assertFalse(self.errors, self.errors)
+
+    def test_reader_falls_back_to_an_existing_chapter_and_clears_deleted_shelf_item(self):
+        page, url = self.browser_page()
+        page.goto(url + '/#reader?dir=Directory+Fixture&aid=201&chapter=099&chapters=001')
+        is_reader_page_loaded(page)
+        expect(page.locator('#pg-label')).to_have_text('1 / 1')
+        page.goto(url + '/#local/201')
+        page.locator('#local-read-btn').click()
+        is_reader_page_loaded(page)
+        page.once('dialog', lambda dialog: dialog.accept())
+        page.locator('#btn-del').click()
+        expect(page).to_have_url(re.compile(r'#local$'))
+        expect(page.get_by_text('Directory Fixture', exact=True)).to_have_count(0)
+        self.assertIsNone(self.fixture.library.get_album('201'))
+        self.assertFalse(self.errors, self.errors)
+
+    def test_double_click_zooms_without_turning_the_page(self):
+        folder = self.fixture.downloads / 'Directory Fixture'
+        (folder / '001_00002.png').write_bytes(self.fixture.image)
+        page, url = self.browser_page()
+        page.goto(url + '/#reader?dir=Directory+Fixture&aid=201&chapter=001')
+        is_reader_page_loaded(page)
+        viewport = page.locator('#vp')
+        box = viewport.bounding_box()
+        viewport.dblclick(position={'x': box['width'] * .88, 'y': box['height'] / 2})
+        expect(page.locator('#reader-zoom-reset')).to_have_text('200%')
+        page.wait_for_timeout(250)
+        expect(page.locator('#pg-label')).to_have_text('1 / 2')
+
     def test_theme_follows_browser_in_library_and_reader(self):
         page, url = self.browser_page()
         root = page.locator('html')

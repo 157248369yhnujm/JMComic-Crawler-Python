@@ -125,10 +125,10 @@ const App: React.FC = () => {
         <main id="main-content" className="folio-main-stage" tabIndex={-1}>
           {route.page === 'home' && <HomePage />}
           {route.page === 'local' && <LocalShelfPage onOpenTagStudio={handleOpenTagStudio} />}
-          {route.page === 'local-detail' && <LocalDetailPage />}
+          {route.page === 'local-detail' && <LocalDetailPage key={route.param} />}
           {route.page === 'search' && <SearchPage />}
           {route.page === 'ranking' && <RankingPage />}
-          {route.page === 'album' && <AlbumDetailPage />}
+          {route.page === 'album' && <AlbumDetailPage key={route.param} />}
           {route.page === 'favorites' && <FavoritesPage />}
           {route.page === 'downloads' && <DownloadsPage />}
           {route.page === 'settings' && <SettingsPage />}

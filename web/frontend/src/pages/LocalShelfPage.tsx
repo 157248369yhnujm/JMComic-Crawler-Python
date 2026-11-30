@@ -15,18 +15,19 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
 import { BookTagModal } from '../components/BookTagModal';
 import { FolioCard } from '../components/FolioCard';
 import { getUnifiedBookmark, useBookmarkVersion } from '../stores/bookmarkStore';
 import {
   albumTagSetCache,
+  deleteLocalBooks,
+  getLibrarySnapshot,
   getAlbumSearchBlob,
   loadLocalLibrary,
   startLibraryTagSync,
   useLibrary,
 } from '../stores/libraryStore';
-import { navigate, useRoute } from '../stores/routerStore';
+import { getRouteSnapshot, navigate, useRoute } from '../stores/routerStore';
 import {
   clearLocalSelection,
   selectManyLocalKeys,
@@ -175,8 +176,13 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
           dirName: dirBase || album.album_title,
         });
         const hasBeenRead = Boolean(album.last_read_at) || Boolean(bm && bm.curPg > 0);
-        const inProgress =
-          Boolean(bm && bm.curPg > 0 && album.image_count > 1 && bm.curPg + 1 < album.image_count);
+        const availableChapters = (album.chapter_prefixes || []).filter((chapter) => album.chapter_counts?.[chapter] !== 0);
+        const chapter = bm?.chapter || availableChapters[0] || '001';
+        const chapterIndex = availableChapters.indexOf(chapter);
+        const chapterPages = bm?.totalPg || album.chapter_counts?.[chapter] || album.image_count;
+        const hasNext = chapterIndex >= 0 && chapterIndex < availableChapters.length - 1;
+        const inProgress = Boolean(album.local_available && bm &&
+          (hasNext || bm.curPg + 1 < chapterPages));
 
         if (readingFilter === 'reading') return inProgress;
         if (readingFilter === 'read') return hasBeenRead;
@@ -302,7 +308,8 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
     setMoreMenuOpen(false);
     showToast('正在扫描本地磁盘归档目录…', 'info');
     await loadLocalLibrary({ force: true });
-    showToast('本地书架索引已刷新', 'success');
+    const error = getLibrarySnapshot().error;
+    showToast(error || '本地书架索引已刷新', error ? 'error' : 'success');
   };
 
   // Batch delete selected local albums
@@ -334,9 +341,8 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
         album_id: b.album_id || undefined,
         album_title: b.album_title || b.title,
       }));
-      const res = await api.deleteLocalAlbums(payload);
-      await loadLocalLibrary({ force: false });
-      clearLocalSelection();
+      const res = await deleteLocalBooks(payload);
+      if (!res.failed_count) clearLocalSelection();
       if (res.failed_count > 0) {
         showToast(`已删除 ${res.deleted_count} 部，失败 ${res.failed_count} 部`, 'warning');
       } else {
@@ -426,11 +432,14 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
                     onClick={() => {
                       setMoreMenuOpen(false);
                       onOpenTagStudio((oldName, newName) => {
-                        if (selectedTags.includes(oldName)) {
-                          updateSelectedTags(
-                            selectedTags.map((t) => (t === oldName ? newName : t))
-                          );
-                        }
+                        const current = getRouteSnapshot();
+                        if (current.page !== 'local') return;
+                        const tags = parseTagsFromSearchParams(current.query);
+                        if (!tags.includes(oldName)) return;
+                        const changed = writeTagsToSearchParams(current.query,
+                          [...new Set(tags.map((tag) => tag === oldName ? newName : tag))]);
+                        navigate(changed.size ? `#local?${changed}` : '#local',
+                          { replace: true, preserveScroll: true });
                       });
                     }}
                   >
@@ -785,6 +794,7 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
                   <button
                     type="button"
                     className="folio-btn primary sm"
+                    disabled={!book.local_available}
                     onClick={() => navigate(localReaderHref(book, bm?.chapter))}
                   >
                     <BookOpen size={13} />
@@ -814,7 +824,7 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
                 albumId={book.album_id || undefined}
                 title={book.album_title || book.title}
                 detailHref={`#local/${encodeURIComponent(key)}`}
-                readHref={localReaderHref(book, bm?.chapter)}
+                readHref={book.local_available ? localReaderHref(book, bm?.chapter) : undefined}
                 directCoverUrl={
                   !book.album_id && dirBase
                     ? `/api/local/dir-cover?name=${encodeURIComponent(dirBase)}`

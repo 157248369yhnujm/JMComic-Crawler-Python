@@ -27,7 +27,7 @@ import {
 } from '../stores/selectionStore';
 import { showToast } from '../stores/toastStore';
 import { refreshDownloads, useTransfers } from '../stores/transferStore';
-import { getViewCache, setViewCache } from '../stores/viewCacheStore';
+import { getViewCache, invalidateViewCache, setViewCache } from '../stores/viewCacheStore';
 import type { SearchItem } from '../types/models';
 import {
   formatNumber,
@@ -102,6 +102,7 @@ export const HomePage: React.FC = () => {
   const [quickIdText, setQuickIdText] = useState('');
   const [quickSubmitting, setQuickSubmitting] = useState(false);
 
+  const [pulseRetryTick, setPulseRetryTick] = useState(0);
   const [pulseTab, setPulseTab] = useState('latest');
   const [pulseItems, setPulseItems] = useState<SearchItem[]>(
     () => getViewCache<SearchItem[]>('home:pulse:latest') || []
@@ -149,7 +150,7 @@ export const HomePage: React.FC = () => {
       });
 
     return () => controller.abort();
-  }, [pulseTab]);
+  }, [pulseTab, pulseRetryTick]);
 
   const recentEntries = useMemo(() => {
     void bmVersion;
@@ -162,9 +163,10 @@ export const HomePage: React.FC = () => {
         const aid = entry.dir.slice(4);
         return library.ownedIds.has(aid);
       }
-      return library.albums.some((b) => {
-        const base = b.album_dir ? b.album_dir.split(/[\\/]/).filter(Boolean).pop() : '';
-        return base === entry.dir || b.album_title === entry.dir;
+      return library.albums.some((book) => {
+        if (!book.local_available || !book.album_dir_effective) return false;
+        const base = book.album_dir_effective.split(/[\\/]/).filter(Boolean).pop();
+        return base === entry.dir;
       });
     });
   }, [bmVersion, library.loadedOnce, library.ownedIds, library.albums]);
@@ -592,9 +594,8 @@ export const HomePage: React.FC = () => {
                 type="button"
                 className="folio-btn subtle sm"
                 onClick={() => {
-                  const current = pulseTab;
-                  setPulseTab('');
-                  requestAnimationFrame(() => setPulseTab(current));
+                  invalidateViewCache(`home:pulse:${pulseTab}`);
+                  setPulseRetryTick((n) => n + 1);
                 }}
               >
                 重试连接

@@ -172,6 +172,9 @@ html[data-reader-page='true'] body {
 }
 
 /* Continuous Scroll Stage */
+.reader-viewport.is-scroll {
+  overflow-anchor: none;
+}
 .reader-viewport.is-scroll.vertical .reader-scroll-track {
   display: flex;
   flex-direction: column;

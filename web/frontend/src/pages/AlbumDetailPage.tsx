@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import {
+  getAuthSnapshot,
   getCachedFavorite,
   setCachedFavorite,
   useAuth,
@@ -39,9 +40,8 @@ export const AlbumDetailPage: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(() => !getViewCache(`album:${albumId}`));
   const [error, setError] = useState<string | null>(null);
 
-  const [favorited, setFavorited] = useState<boolean | null>(
-    () => getCachedFavorite(albumId) ?? null
-  );
+  const favorited = auth.loggedIn ? getCachedFavorite(albumId) ?? null : null;
+  const [favoriteReload, setFavoriteReload] = useState(0);
   const [favStatusFailed, setFavStatusFailed] = useState(false);
   const [favBusy, setFavBusy] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -57,6 +57,7 @@ export const AlbumDetailPage: React.FC = () => {
       setLoading(false);
       setError(null);
     } else {
+      setDetail(null);
       setLoading(true);
       setError(null);
     }
@@ -73,7 +74,7 @@ export const AlbumDetailPage: React.FC = () => {
         if (controller.signal.aborted || (err instanceof ApiError && err.code === 'ABORTED')) {
           return;
         }
-        setError(err instanceof Error ? err.message : '加载作品详情失败');
+        if (!cached) setError(err instanceof Error ? err.message : '加载作品详情失败');
         setLoading(false);
       });
 
@@ -87,31 +88,21 @@ export const AlbumDetailPage: React.FC = () => {
     return () => controller.abort();
   }, [albumId]);
 
-  // Query favorite status
-  const loadFavoriteState = (signal?: AbortSignal) => {
-    if (!albumId) return;
+  useEffect(() => {
     setFavStatusFailed(false);
-    api
-      .favoriteStatus(albumId, { signal })
+    if (!albumId || !auth.loggedIn || favBusy) return;
+    const controller = new AbortController();
+    api.favoriteStatus(albumId, { signal: controller.signal })
       .then((res) => {
-        if (signal?.aborted) return;
-        if (res.logged_in && typeof res.favorited === 'boolean') {
-          setFavorited(res.favorited);
+        if (!controller.signal.aborted && res.logged_in && typeof res.favorited === 'boolean') {
           setCachedFavorite(albumId, res.favorited);
-        } else {
-          setFavorited(null);
         }
       })
       .catch(() => {
-        if (!signal?.aborted) setFavStatusFailed(true);
+        if (!controller.signal.aborted) setFavStatusFailed(true);
       });
-  };
-
-  useEffect(() => {
-    const controller = new AbortController();
-    loadFavoriteState(controller.signal);
     return () => controller.abort();
-  }, [albumId, auth.loggedIn]);
+  }, [albumId, auth.loggedIn, auth.username, favoriteReload, favBusy]);
 
   useEffect(() => {
     if (detail?.name) {
@@ -120,24 +111,20 @@ export const AlbumDetailPage: React.FC = () => {
   }, [detail]);
 
   const localShelfBook = library.albumById.get(albumId);
-  const dirBase = useMemo(() => {
-    if (!localShelfBook?.album_dir) return '';
-    return localShelfBook.album_dir.split(/[\\/]/).filter(Boolean).pop() || '';
-  }, [localShelfBook]);
-
-  // Set of locally available 3-digit chapter prefixes ('001', '002', ...)
-  const localChapterSet = useMemo(() => {
-    const set = new Set<string>();
-    if (localCheck?.has_local && localCheck.chapters) {
-      for (const ch of localCheck.chapters) set.add(ch);
-    }
-    if (localShelfBook?.local_available && localShelfBook.chapter_prefixes) {
-      for (const ch of localShelfBook.chapter_prefixes) set.add(ch);
-    }
-    return set;
-  }, [localCheck, localShelfBook]);
-
-  const hasAnyLocal = localChapterSet.size > 0 || Boolean(localCheck?.has_local || localShelfBook?.local_available);
+  const dirBase = localCheck?.album_dir ||
+    (localShelfBook?.album_dir_effective || '').split(/[\\/]/).filter(Boolean).pop() || '';
+  const directoryChapters = localCheck
+    ? localCheck.directory_chapters ?? (localCheck.mode === 'dir' ? localCheck.chapters ?? [] : [])
+    : localShelfBook?.local_available && dirBase && !localShelfBook.prefer_zip
+      ? (localShelfBook.chapter_prefixes || []).filter((chapter) => localShelfBook.chapter_counts?.[chapter] !== 0)
+      : [];
+  const zipChapters = localCheck
+    ? (localCheck.mode === 'zip' ? localCheck.chapters ?? [] : [])
+    : localShelfBook?.local_available && localShelfBook.has_zip && localShelfBook.prefer_zip
+      ? (localShelfBook.chapter_prefixes || []).filter((chapter) => localShelfBook.chapter_counts?.[chapter] !== 0)
+      : [];
+  const localChapterSet = new Set([...directoryChapters, ...zipChapters]);
+  const hasAnyLocal = localCheck?.has_local ?? Boolean(localShelfBook?.local_available);
 
   const bookmark = useMemo(() => {
     void bmVersion;
@@ -152,11 +139,8 @@ export const AlbumDetailPage: React.FC = () => {
     const isChapLocal = localChapterSet.has(sortPad);
 
     if (isChapLocal) {
-      const useZip =
-        Boolean(localCheck?.has_local) ||
-        Boolean(localShelfBook?.has_zip && (localShelfBook.prefer_zip || !localShelfBook.album_dir_effective));
-
-      const allLocalChaps = Array.from(localChapterSet).sort();
+      const useZip = zipChapters.includes(sortPad);
+      const allLocalChaps = (useZip ? zipChapters : directoryChapters).slice().sort((a, b) => Number(a) - Number(b));
       const qs = new URLSearchParams();
       if (useZip) {
         qs.set('dir', `zip:${albumId}`);
@@ -177,7 +161,7 @@ export const AlbumDetailPage: React.FC = () => {
     return { href: `#reader?${qs.toString()}`, isLocal: false };
   };
 
-  const primaryReadHref = useMemo(() => {
+  const primaryReadHref = (() => {
     const episodes = detail?.episode_list || [];
     if (episodes.length === 0) return '';
 
@@ -196,7 +180,7 @@ export const AlbumDetailPage: React.FC = () => {
     }
 
     return buildEpisodeReaderHref(episodes[0], 0).href;
-  }, [detail, bookmark, localChapterSet]);
+  })();
 
   // Preload opening page of first chapter so entering reader feels instant
   useEffect(() => {
@@ -226,7 +210,7 @@ export const AlbumDetailPage: React.FC = () => {
 
   const handleToggleFavorite = async () => {
     if (favStatusFailed) {
-      loadFavoriteState();
+      setFavoriteReload((count) => count + 1);
       return;
     }
     if (favorited === null && !auth.loggedIn) {
@@ -235,17 +219,16 @@ export const AlbumDetailPage: React.FC = () => {
     }
     if (favBusy) return;
     setFavBusy(true);
+    const account = auth.username;
     try {
       if (favorited) {
         await api.removeFavorite(albumId);
-        setFavorited(false);
-        setCachedFavorite(albumId, false);
+        if (getAuthSnapshot().loggedIn && getAuthSnapshot().username === account) setCachedFavorite(albumId, false);
         invalidateViewCache('favorites:');
         showToast('已取消云端收藏', 'info');
       } else {
         await api.addFavorite(albumId, folderIdParam || '0');
-        setFavorited(true);
-        setCachedFavorite(albumId, true);
+        if (getAuthSnapshot().loggedIn && getAuthSnapshot().username === account) setCachedFavorite(albumId, true);
         invalidateViewCache('favorites:');
         showToast('已加入云端收藏夹', 'success');
       }

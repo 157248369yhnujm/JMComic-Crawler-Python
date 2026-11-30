@@ -22,6 +22,7 @@ export interface SearchPageData {
   items: SearchItem[];
   total: number;
   page_count: number;
+  page_size?: number;
   current_page: number;
   rank_type?: string;
   folder_list?: FavoriteFolder[];
@@ -221,6 +222,8 @@ export interface LocalAlbum {
 export interface LocalCheckResult {
   has_local: boolean;
   mode?: 'zip' | 'dir';
+  directory_chapters?: string[];
+  album_dir?: string | null;
   album_id: string;
   chapters?: string[];
 }

@@ -135,12 +135,14 @@ export function createScrollMotion(adapter: ScrollMotionAdapter): ScrollMotionCo
       }
 
       clearHoldTimer();
+      const sameDirection = mode === 'tap' && activeSign === directionSign;
+      if (activeSign !== directionSign) velocityPxPerSec = 0;
       activeSign = directionSign;
       const now = adapter.now();
       const current = adapter.getPosition();
       const maxPending = vp * MAX_PENDING_RATIO;
 
-      const baseTarget = mode === 'tap' ? targetPos : current;
+      const baseTarget = sameDirection ? targetPos : current;
       const rawRemaining = baseTarget - current + stepDelta;
       const clampedRemaining =
         directionSign > 0

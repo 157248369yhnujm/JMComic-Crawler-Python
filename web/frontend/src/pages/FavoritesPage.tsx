@@ -6,6 +6,7 @@ import { OnlineBatchBar } from '../components/OnlineBatchBar';
 import { Pagination } from '../components/Pagination';
 import {
   checkAuthStatus,
+  getAuthSnapshot,
   loginAccount,
   logoutAccount,
   setCachedFavorite,
@@ -13,7 +14,7 @@ import {
 } from '../stores/authStore';
 import { getUnifiedBookmark, useBookmarkVersion } from '../stores/bookmarkStore';
 import { useLibrary } from '../stores/libraryStore';
-import { navigate, useRoute } from '../stores/routerStore';
+import { getRouteSnapshot, navigate, useRoute } from '../stores/routerStore';
 import {
   setBatchMode,
   syncOnlineSelectionScope,
@@ -46,18 +47,25 @@ export const FavoritesPage: React.FC = () => {
   const [refreshTick, setRefreshTick] = useState(0);
 
   const abortRef = useRef<AbortController | null>(null);
+  const removingIds = useRef(new Set<string>());
 
   useEffect(() => {
     document.title = '我的收藏 · 帙 FOLIO';
-    syncOnlineSelectionScope('favorites');
     if (!auth.initialized) {
       void checkAuthStatus();
     }
   }, []);
 
   useEffect(() => {
+    syncOnlineSelectionScope(`favorites:${auth.username ?? ''}|${folderId}|${orderBy}`);
+  }, [auth.username, folderId, orderBy]);
+
+  useEffect(() => {
     if (!auth.loggedIn) {
       setData(null);
+      setFolders([]);
+      setLoading(false);
+      setError(null);
       return;
     }
 
@@ -75,9 +83,7 @@ export const FavoritesPage: React.FC = () => {
       .then((res) => {
         if (controller.signal.aborted) return;
         setData(res);
-        if (Array.isArray(res.folder_list) && res.folder_list.length > 0) {
-          setFolders(res.folder_list);
-        }
+        if (Array.isArray(res.folder_list)) setFolders(res.folder_list);
         for (const it of res.items || []) {
           setCachedFavorite(String(it.album_id), true);
         }
@@ -92,7 +98,7 @@ export const FavoritesPage: React.FC = () => {
       });
 
     return () => controller.abort();
-  }, [auth.loggedIn, folderId, orderBy, page, refreshTick]);
+  }, [auth.loggedIn, auth.username, folderId, orderBy, page, refreshTick]);
 
   const updateUrl = (next: { folder_id?: string; order_by?: string; page?: number }) => {
     const f = next.folder_id ?? folderId;
@@ -119,32 +125,40 @@ export const FavoritesPage: React.FC = () => {
   };
 
   const handleLogout = async () => {
-    await logoutAccount();
-    showToast('已安全退出登录', 'info');
+    try {
+      await logoutAccount();
+      showToast('已安全退出登录', 'info');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '退出登录失败', 'error');
+    }
   };
 
   const handleRemoveFavorite = async (albumId: string) => {
+    if (removingIds.current.has(albumId)) return;
+    removingIds.current.add(albumId);
+    const account = auth.username;
     try {
       await api.removeFavorite(albumId);
+      const currentAuth = getAuthSnapshot();
+      if (!currentAuth.loggedIn || currentAuth.username !== account) return;
       setCachedFavorite(albumId, false);
       showToast(`已从收藏夹移除 JM${albumId}`, 'info');
 
-      setData((prev) => {
-        if (!prev) return prev;
-        const remaining = (prev.items || []).filter(
-          (i) => String(i.album_id) !== String(albumId)
-        );
-        if (remaining.length === 0 && page > 1) {
-          requestAnimationFrame(() => updateUrl({ page: page - 1 }));
-        }
-        return {
-          ...prev,
-          items: remaining,
-          total: Math.max(0, (prev.total || 1) - 1),
-        };
-      });
+      if (getRouteSnapshot().rawHash === route.rawHash) {
+        const remaining = (data?.items || []).filter((item) => String(item.album_id) !== albumId);
+        if (remaining.length === 0 && page > 1) updateUrl({ page: page - 1 });
+        setData((previous) => previous && ({
+          ...previous,
+          items: previous.items.filter((item) => String(item.album_id) !== albumId),
+          total: Math.max(0, previous.total - Number(previous.items.some((item) => String(item.album_id) === albumId))),
+        }));
+      }
+      abortRef.current?.abort();
+      setRefreshTick((tick) => tick + 1);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '取消收藏失败', 'error');
+    } finally {
+      removingIds.current.delete(albumId);
     }
   };
 

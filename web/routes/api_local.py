@@ -150,9 +150,9 @@ def _zip_page(data, filename, stat, path):
 
 def _get_download_dir():
     from option_builder import load_settings
-    from config import SETTINGS_FILE
+    from config import DEFAULT_SETTINGS, SETTINGS_FILE
     settings = load_settings(SETTINGS_FILE)
-    return settings.get('download_dir', '')
+    return settings.get('download_dir') or DEFAULT_SETTINGS['download_dir']
 
 
 def _find_album_dir(album_title: str, album_id=None) -> str | None:
@@ -170,7 +170,9 @@ def _find_album_dir(album_title: str, album_id=None) -> str | None:
                 and os.path.basename(saved_dir) not in _RESERVED_DOWNLOAD_DIRS):
             return saved_dir
     candidate = normalize_under(download_dir, album_title) if album_title else None
-    if candidate and os.path.dirname(candidate) == os.path.realpath(download_dir) and os.path.isdir(candidate) and not (registered and registered.get("album_dir")):
+    if (candidate and os.path.dirname(candidate) == os.path.realpath(download_dir)
+            and os.path.basename(candidate) not in _RESERVED_DOWNLOAD_DIRS
+            and os.path.isdir(candidate) and not (registered and registered.get('album_dir'))):
         return candidate
 
     try:
@@ -583,20 +585,15 @@ def get_local_albums():
         if not db:
             return err("书架数据库不可用，请检查本地数据库", 503, "LIBRARY_UNAVAILABLE")
 
-        force = request.args.get('force', '0') == '1'
-        if force:
-            from option_builder import load_settings
-            from config import SETTINGS_FILE
-            settings = load_settings(SETTINGS_FILE)
-            dl_dir = settings.get('download_dir', '')
-            if dl_dir:
-                manager = current_app.config.get('download_manager')
-                with manager.publication_guard() if manager else nullcontext():
-                    db.resync_from_filesystem(dl_dir)
+        download_dir = _get_download_dir()
+        if download_dir and request.args.get('force', '0') == '1':
+            manager = current_app.config.get('download_manager')
+            with manager.publication_guard() if manager else nullcontext():
+                db.resync_from_filesystem(download_dir)
 
         sort_by = request.args.get('sort_by', 'updated_at')
         sort_order = request.args.get('sort_order', 'DESC')
-        albums = db.list_albums_with_chapters(sort_by=sort_by, sort_order=sort_order)
+        albums = db.list_albums_with_chapters(sort_by=sort_by, sort_order=sort_order, download_dir=download_dir)
 
         return jsonify({"success": True, "data": {"albums": albums}})
     except Exception as e:
@@ -1296,6 +1293,7 @@ def delete_local_albums():
 
         manager = current_app.config.get('download_manager')
         deleted_count = 0
+        deleted_items = []
         failed_items = []
         zip_dir = os.path.join(download_dir, 'zip')
         download_dir_real = os.path.realpath(download_dir)
@@ -1378,12 +1376,19 @@ def delete_local_albums():
                     if manager:
                         manager.cleanup_superseded_stages(superseded)
                     _delete_album_caches(album_id, photo_ids)
-                deleted_count += int(removed or db_row is not None)
+                if removed or db_row is not None:
+                    deleted_count += 1
+                    deleted_items.append({
+                        'album_id': album_id or None,
+                        'album_title': db_row['title'] if db_row else album_title,
+                        'directory': os.path.basename(dir_path) if dir_path else None,
+                    })
 
         return jsonify({
             "success": True,
             "data": {
                 "deleted_count": deleted_count,
+                "deleted_items": deleted_items,
                 "failed_count": len(failed_items),
                 "failed_items": failed_items
             }
