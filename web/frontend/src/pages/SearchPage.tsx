@@ -58,7 +58,7 @@ export const SearchPage: React.FC = () => {
   const urlType = route.query.get('type') || '0';
   const urlOrder = route.query.get('order') || 'mr';
   const urlTime = route.query.get('time') || 'a';
-  const urlCategory = route.query.get('category') || '';
+  const urlCategory = urlType === '0' ? route.query.get('category') || '' : '';
   const urlPage = Math.max(1, Number(route.query.get('page') || '1') || 1);
 
   const [inputQ, setInputQ] = useState(urlQ);
@@ -77,8 +77,11 @@ export const SearchPage: React.FC = () => {
 
   useEffect(() => {
     document.title = urlQ ? `检索「${urlQ}」 · 帙 FOLIO` : '探索作品 · 帙 FOLIO';
-    syncOnlineSelectionScope('search');
   }, [urlQ]);
+
+  useEffect(() => {
+    syncOnlineSelectionScope(`search:${JSON.stringify([urlQ, urlType, urlOrder, urlTime, urlCategory])}`);
+  }, [urlQ, urlType, urlOrder, urlTime, urlCategory]);
 
   // Sync controlled inputs with URL params
   useEffect(() => {
@@ -205,7 +208,9 @@ export const SearchPage: React.FC = () => {
     if (next.page > 1) qs.set('page', String(next.page));
 
     const nextHash = qs.toString() ? `#search?${qs.toString()}` : '#search';
-    if (nextHash === route.rawHash && forceFresh) {
+    const sameSearch = next.q === urlQ && next.type === urlType && next.order === urlOrder &&
+      next.time === urlTime && (next.type === '0' ? next.category : '') === urlCategory && next.page === urlPage;
+    if (sameSearch && forceFresh) {
       executeFetch(next, true);
     } else {
       navigate(nextHash);

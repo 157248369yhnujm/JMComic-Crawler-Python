@@ -11,6 +11,9 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { checkAuthStatus } from '../stores/authStore';
+import { loadLocalLibrary } from '../stores/libraryStore';
+import { setDedupSimilar } from '../stores/selectionStore';
+import { invalidateViewCache } from '../stores/viewCacheStore';
 import { showToast } from '../stores/toastStore';
 import type { ProxyTestResult, UserSettings } from '../types/models';
 
@@ -18,28 +21,39 @@ export const SettingsPage: React.FC = () => {
   const [form, setForm] = useState<UserSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [dirty, setDirty] = useState(false);
+  const [saved, setSaved] = useState<UserSettings | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const dirty = Boolean(form && saved && Object.keys(form).some((key) =>
+    form[key as keyof UserSettings] !== saved[key as keyof UserSettings]));
 
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyResult, setProxyResult] = useState<ProxyTestResult | null>(null);
 
   useEffect(() => {
     document.title = '偏好设置 · 帙 FOLIO';
-    api
-      .getSettings()
-      .then((res) => {
-        setForm(res);
-        setLoading(false);
+    const controller = new AbortController();
+    setLoading(true);
+    setLoadError(null);
+    api.getSettings({ signal: controller.signal })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setForm(data);
+        setSaved(data);
       })
-      .catch((err) => {
-        showToast(err instanceof Error ? err.message : '加载设置失败', 'error');
-        setLoading(false);
+      .catch((error) => {
+        if (!controller.signal.aborted) {
+          setLoadError(error instanceof Error ? error.message : '加载设置失败');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
       });
-  }, []);
+    return () => controller.abort();
+  }, [loadAttempt]);
 
   const patchForm = <K extends keyof UserSettings>(key: K, val: UserSettings[K]) => {
     setForm((prev) => (prev ? { ...prev, [key]: val } : prev));
-    setDirty(true);
   };
 
   const handleSave = async (e?: React.FormEvent) => {
@@ -48,8 +62,12 @@ export const SettingsPage: React.FC = () => {
     setSaving(true);
     try {
       const updated = await api.updateSettings(form);
-      setForm(updated);
-      setDirty(false);
+      setForm((current) => current === form ? updated : current);
+      setSaved(updated);
+      setDedupSimilar(Boolean(updated.dedup_similar));
+      invalidateViewCache('');
+      void checkAuthStatus();
+      if (updated.download_dir !== saved?.download_dir) void loadLocalLibrary({ force: true });
       showToast('系统偏好设置已保存生效', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '保存设置失败', 'error');
@@ -78,6 +96,8 @@ export const SettingsPage: React.FC = () => {
     try {
       await api.clearCredentials();
       setForm((prev) => (prev ? { ...prev, jm_username: '', jm_password: '' } : prev));
+      setSaved((prev) => (prev ? { ...prev, jm_username: '', jm_password: '' } : prev));
+      invalidateViewCache('favorites:');
       await checkAuthStatus();
       showToast('账号凭据已安全清除', 'info');
     } catch (err) {
@@ -85,12 +105,25 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  if (loading || !form) {
+  if (loading) {
     return (
       <div className="folio-page settings-atelier-page">
         <div className="folio-state-block">
           <div className="folio-spinner" />
           <p>正在读取系统配置…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError || !form) {
+    return (
+      <div className="folio-page settings-atelier-page">
+        <div className="folio-state-block" role="alert">
+          <p>{loadError || '读取系统配置失败'}</p>
+          <button type="button" className="folio-btn primary" onClick={() => setLoadAttempt((n) => n + 1)}>
+            重试
+          </button>
         </div>
       </div>
     );

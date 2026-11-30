@@ -25,6 +25,7 @@ import {
   recordRecentReading,
   writeBookmark,
 } from '../stores/bookmarkStore';
+import { deleteLocalBooks } from '../stores/libraryStore';
 import { navigate, navigateBackFromOverlay } from '../stores/routerStore';
 import {
   setReaderCanvasMode,
@@ -181,6 +182,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
   const [chaptersOpen, setChaptersOpen] = useState<boolean>(false);
   const [moreSheetOpen, setMoreSheetOpen] = useState<boolean>(false);
   const [randomBusy, setRandomBusy] = useState<boolean>(false);
+  const [deleting, setDeleting] = useState(false);
+  const deletedSessionRef = useRef<ResolvedBookSession | null>(null);
+  const pendingCanvasClick = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollKeyRef = useRef<string | null>(null);
+  const pinnedPageRef = useRef<{ page: number; position: number } | null>(null);
 
   // Page natural dimensions & error states
   const [pageDims, setPageDims] = useState<Record<number, { w: number; h: number }>>({});
@@ -519,6 +525,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
       chapterAbortRef.current?.abort();
       randomAbortRef.current?.abort();
       scrollMotionRef.current?.stop();
+      if (pendingCanvasClick.current !== null) clearTimeout(pendingCanvasClick.current);
       imagePoolRef.current?.destroy();
       if (window.__readerScrollObs) {
         window.__readerScrollObs.disconnect();
@@ -615,7 +622,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
   const sourceParam = query.get('source') || '';
   const folderIdParam = query.get('folder_id') || '';
 
-  const queryIdentity = `${editionParam}|${dirParam}|${aidParam}|${chapterParam}|${titleParam}|${volumeParam}`;
+  const queryIdentity = query.toString();
 
   // Load book / chapter metadata
   useEffect(() => {
@@ -628,6 +635,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     chapterAbortRef.current = controller;
 
     setLoading(true);
+    deletedSessionRef.current = null;
     setLoadError(null);
     setPageDims({});
     setFailedPages(new Set());
@@ -665,7 +673,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           const zipData = await api.listZipImages(zipAid, { signal: controller.signal });
           if (controller.signal.aborted) return;
 
-          const chapKeys = Object.keys(zipData.chapters || {}).sort();
+          const chapKeys = Object.keys(zipData.chapters || {}).sort((a, b) => Number(a) - Number(b));
           if (chapKeys.length === 0) {
             throw new Error('压缩包内未找到有效章节图片');
           }
@@ -686,7 +694,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           );
 
           const initialPg =
-            unified && (!unified.chapter || unified.chapter === targetChap)
+            unified && (unified.chapter === targetChap || (!unified.chapter && chapKeys.length === 1))
               ? Math.min(Math.max(0, pageUrls.length - 1), Math.max(0, unified.curPg))
               : 0;
 
@@ -727,23 +735,27 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             : [];
           const storageKey = `local_${dirParam}`;
           const bm = getUnifiedBookmark({ albumId: aidParam || null, dirName: dirParam });
-          const targetChap = chapterParam || bm?.chapter || explicitChapters[0] || '001';
-
-          const dirData = await api.listDirImages(dirParam, targetChap, {
-            signal: controller.signal,
-          });
-          if (controller.signal.aborted) return;
-
-          const files = dirData.images || [];
-          if (files.length === 0) {
-            throw new Error('本地目录中未找到章节图片');
+          const preferred = chapterParam || bm?.chapter || '';
+          const candidates = [...new Set([preferred, ...explicitChapters, '001'].filter(Boolean))];
+          let targetChap = candidates[0] || '001';
+          let files: string[] = [];
+          for (const chapter of candidates) {
+            const result = await api.listDirImages(dirParam, chapter, { signal: controller.signal });
+            if (controller.signal.aborted) return;
+            if (result.images?.length) {
+              targetChap = chapter;
+              files = result.images;
+              break;
+            }
           }
+          if (!files.length) throw new Error('本地目录中未找到章节图片');
 
           const pageUrls = files.map(
             (f) =>
               `/api/local/dir-image?name=${encodeURIComponent(dirParam)}&file=${encodeURIComponent(f)}`
           );
-          const allChapIds = explicitChapters.length > 0 ? explicitChapters : [targetChap];
+          const allChapIds = [...new Set([...explicitChapters, targetChap])]
+            .filter((chapter) => !candidates.slice(0, candidates.indexOf(targetChap)).includes(chapter));
           const chapters: ChapterDescriptor[] = allChapIds.map((ck, idx) => ({
             id: ck,
             sort: String(Number(ck) || idx + 1),
@@ -751,7 +763,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           }));
 
           const initialPg =
-            bm && (!bm.chapter || bm.chapter === targetChap)
+            bm && (bm.chapter === targetChap || (!bm.chapter && allChapIds.length === 1))
               ? Math.min(Math.max(0, pageUrls.length - 1), Math.max(0, bm.curPg))
               : 0;
 
@@ -789,12 +801,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           }
 
           const bm = getUnifiedBookmark({ albumId: titleParam });
-          const targetVolume =
-            volumeParam && episodes.some((e) => String(e.photo_id) === volumeParam)
-              ? volumeParam
-              : bm?.photoId && episodes.some((e) => String(e.photo_id) === String(bm.photoId))
-                ? String(bm.photoId)
-                : String(episodes[0].photo_id);
+          const savedEpisode = episodes.find((episode, idx) =>
+            (bm?.photoId && String(episode.photo_id) === bm.photoId) ||
+            (bm?.chapter && String(Number(episode.sort) || idx + 1).padStart(3, '0') === bm.chapter));
+          const targetVolume = volumeParam && episodes.some((ep) => String(ep.photo_id) === volumeParam)
+            ? volumeParam : String(savedEpisode?.photo_id ?? episodes[0].photo_id);
 
           const cfg = await api.getChapterConfig(titleParam, targetVolume, {
             signal: controller.signal,
@@ -822,7 +833,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           const activeLabel = activeEpIdx >= 0 ? chapters[activeEpIdx].label : '';
           const bookName = album.name || `JM${titleParam}`;
           const initialPg =
-            bm && (!bm.photoId || String(bm.photoId) === targetVolume)
+            bm && (String(savedEpisode?.photo_id) === targetVolume || (!bm.photoId && !bm.chapter && chapters.length === 1))
               ? Math.min(numPages - 1, Math.max(0, bm.curPg))
               : 0;
 
@@ -868,7 +879,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
 
   // Persist reading bookmark & recent list synchronously whenever session or curPg changes
   useEffect(() => {
-    if (!session || loading || totalPages <= 0) return;
+    if (!session || deletedSessionRef.current === session || loading || totalPages <= 0) return;
 
     const clampedPg = Math.min(totalPages - 1, Math.max(0, curPg));
     writeBookmark(
@@ -876,9 +887,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
       {
         photoId: session.kind === 'online' ? session.currentChapterId : undefined,
         chapter:
-          session.kind === 'zip' || session.kind === 'dir'
-            ? session.currentChapterId
-            : undefined,
+          session.kind === 'online'
+            ? session.chapters.find((chapter) => chapter.id === session.currentChapterId)?.sort.padStart(3, '0')
+            : session.currentChapterId,
         curPg: clampedPg,
         totalPg: totalPages,
         updatedAt: Date.now(),
@@ -995,6 +1006,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     (targetZeroBased: number) => {
       if (!session || totalPages <= 0) return;
       const clamped = Math.min(totalPages - 1, Math.max(0, Math.floor(targetZeroBased)));
+      curPgRef.current = clamped;
       setCurPg(clamped);
       setZoom(1);
 
@@ -1006,10 +1018,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           markProgrammaticScroll();
           const sideways = prefs.rot === 90 || prefs.rot === 270;
           if (sideways) {
-            vp.scrollLeft = pageEl.offsetLeft;
+            vp.scrollLeft = pageEl.offsetLeft - Math.max(0, (vp.clientWidth - pageEl.offsetWidth) / 2);
           } else {
-            vp.scrollTop = pageEl.offsetTop;
+            vp.scrollTop = pageEl.offsetTop - Math.max(0, (vp.clientHeight - pageEl.offsetHeight) / 2);
           }
+          pinnedPageRef.current = { page: clamped, position: sideways ? vp.scrollLeft : vp.scrollTop };
           imagePoolRef.current?.syncActiveWindow(new Set([clamped]), clamped, totalPages);
         }
       } else if (vpRef.current) {
@@ -1029,6 +1042,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
       if (Number.isFinite(val)) {
         jumpToPage(val - 1);
       }
+      el.blur();
     };
     el.addEventListener('change', handleNativeChange);
     return () => el.removeEventListener('change', handleNativeChange);
@@ -1166,100 +1180,129 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
       }
     }
 
-    const visibleSet = new Set<number>();
+    const nearby = new Set<number>();
+    const visible = new Set<number>();
     const sideways = prefs.rot === 90 || prefs.rot === 270;
+    const reverse = prefs.rot === 90 || prefs.rot === 180;
     const initialAnchor = Math.min(totalPages - 1, Math.max(0, curPgRef.current));
+    const nodes = Array.from(vp.querySelectorAll<HTMLElement>('.spage'));
+    const getPosition = () => sideways ? vp.scrollLeft : vp.scrollTop;
+    const viewportSize = () => sideways ? vp.clientWidth : vp.clientHeight;
+    const maxPosition = () => Math.max(0, (sideways ? vp.scrollWidth : vp.scrollHeight) - viewportSize());
+    let trackingFrame: number | null = null;
+    let preloadChanged = false;
 
-    // Synchronously position scroll viewport BEFORE observing so switching books/chapters
-    // never inherits the previous book's scrollTop/scrollLeft or fires stale anchor pages.
     markProgrammaticScroll();
-    const initialNode = vp.querySelector<HTMLElement>(`.spage[data-pg="${initialAnchor}"]`);
     if (sideways) {
       vp.scrollTop = 0;
-      if (initialNode) {
-        vp.scrollLeft = prefs.rot === 270 && initialAnchor === 0 ? 0 : initialNode.offsetLeft;
-      } else {
-        vp.scrollLeft = 0;
-      }
-      lastScrollPosRef.current = vp.scrollLeft;
+      vp.scrollLeft = initialAnchor === 0 ? (reverse ? maxPosition() : 0) : nodes[initialAnchor]?.offsetLeft ?? 0;
     } else {
       vp.scrollLeft = 0;
-      if (initialNode) {
-        vp.scrollTop = prefs.rot === 0 && initialAnchor === 0 ? 0 : initialNode.offsetTop;
-      } else {
-        vp.scrollTop = 0;
-      }
-      lastScrollPosRef.current = vp.scrollTop;
+      vp.scrollTop = initialAnchor === 0 ? (reverse ? maxPosition() : 0) : nodes[initialAnchor]?.offsetTop ?? 0;
     }
+    pinnedPageRef.current = { page: initialAnchor, position: getPosition() };
+    lastScrollPosRef.current = getPosition();
+    pool.syncActiveWindow(new Set([initialAnchor]), initialAnchor, totalPages);
 
-    const obs = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          const pgAttr = (entry.target as HTMLElement).dataset.pg;
-          const idx = Number(pgAttr);
-          if (!Number.isFinite(idx)) continue;
-          if (entry.isIntersecting) {
-            visibleSet.add(idx);
-          } else {
-            visibleSet.delete(idx);
+    function trackVisiblePage() {
+      trackingFrame = null;
+      const position = getPosition();
+      const max = maxPosition();
+      const pinned = pinnedPageRef.current;
+      let anchor = curPgRef.current;
+      if (pinned && Math.abs(position - pinned.position) <= 1) {
+        anchor = pinned.page;
+      } else {
+        pinnedPageRef.current = null;
+        if (max > 2 && (reverse ? position <= 2 : position >= max - 2)) {
+          anchor = totalPages - 1;
+        } else if (max > 2 && (reverse ? position >= max - 2 : position <= 2)) {
+          anchor = 0;
+        } else {
+          const viewport = vp!.getBoundingClientRect();
+          const start = sideways ? viewport.left : viewport.top;
+          const end = sideways ? viewport.right : viewport.bottom;
+          const center = (start + end) / 2;
+          let bestDistance = Infinity;
+          let bestOverlap = 0;
+          for (const index of visible) {
+            const bounds = nodes[index].getBoundingClientRect();
+            const first = sideways ? bounds.left : bounds.top;
+            const last = sideways ? bounds.right : bounds.bottom;
+            const overlap = Math.min(end, last) - Math.max(start, first);
+            if (overlap <= 0) continue;
+            const distance = Math.max(first - center, center - last, 0);
+            if (distance < bestDistance || (distance === bestDistance && overlap > bestOverlap)) {
+              bestDistance = distance;
+              bestOverlap = overlap;
+              anchor = index;
+            }
           }
         }
-        if (visibleSet.size > 0) {
-          const sorted = Array.from(visibleSet).sort((a, b) => a - b);
-          const anchor = sorted[0];
-          setCurPg(anchor);
-          pool.syncActiveWindow(visibleSet, anchor, totalPages);
-        }
-      },
-      { root: vp, rootMargin: '240px' }
-    );
-    window.__readerScrollObs = obs;
-
-    const pageNodes = vp.querySelectorAll<HTMLElement>('.spage');
-    pageNodes.forEach((node) => obs.observe(node));
-
-    // Kickstart active image pool after layout settles
-    const initRafId = requestAnimationFrame(() => {
-      markProgrammaticScroll();
-      const targetNode = vp.querySelector<HTMLElement>(`.spage[data-pg="${initialAnchor}"]`);
-      if (targetNode) {
-        if (sideways) {
-          vp.scrollLeft = prefs.rot === 270 && initialAnchor === 0 ? 0 : targetNode.offsetLeft;
-          lastScrollPosRef.current = vp.scrollLeft;
-        } else {
-          vp.scrollTop = prefs.rot === 0 && initialAnchor === 0 ? 0 : targetNode.offsetTop;
-          lastScrollPosRef.current = vp.scrollTop;
-        }
       }
-      visibleSet.add(initialAnchor);
-      pool.syncActiveWindow(visibleSet, initialAnchor, totalPages);
-    });
+      const anchorChanged = anchor !== curPgRef.current;
+      if (anchorChanged) {
+        curPgRef.current = anchor;
+        setCurPg(anchor);
+      }
+      if (anchorChanged || preloadChanged) {
+        preloadChanged = false;
+        pool.syncActiveWindow(nearby, anchor, totalPages);
+      }
+    }
+
+    function requestTracking() {
+      if (trackingFrame === null) trackingFrame = requestAnimationFrame(trackVisiblePage);
+    }
+
+    function trackIntersections(entries: IntersectionObserverEntry[], targets: Set<number>) {
+      for (const entry of entries) {
+        const index = Number((entry.target as HTMLElement).dataset.pg);
+        if (!Number.isInteger(index)) continue;
+        if (entry.isIntersecting) targets.add(index);
+        else targets.delete(index);
+      }
+      requestTracking();
+    }
+
+    const preloadObserver = new IntersectionObserver((entries) => {
+      preloadChanged = true;
+      trackIntersections(entries, nearby);
+    }, { root: vp, rootMargin: '240px' });
+    const pageObserver = new IntersectionObserver((entries) => trackIntersections(entries, visible),
+      { root: vp });
+    window.__readerScrollObs = preloadObserver;
+    for (const node of nodes) {
+      preloadObserver.observe(node);
+      pageObserver.observe(node);
+    }
+    vp.addEventListener('scroll', requestTracking, { passive: true });
 
     const motion = createScrollMotion({
       now: () => performance.now(),
       requestFrame: (cb) => requestAnimationFrame(cb),
       cancelFrame: (id) => cancelAnimationFrame(id),
-      getPosition: () => (sideways ? vp.scrollLeft : vp.scrollTop),
+      getPosition,
       setPosition: (pos) => {
         if (sideways) vp.scrollLeft = pos;
         else vp.scrollTop = pos;
       },
-      getViewportSize: () => (sideways ? vp.clientWidth : vp.clientHeight),
-      getMaxPosition: () =>
-        sideways
-          ? Math.max(0, vp.scrollWidth - vp.clientWidth)
-          : Math.max(0, vp.scrollHeight - vp.clientHeight),
+      getViewportSize: viewportSize,
+      getMaxPosition: maxPosition,
       prefersReducedMotion: () =>
         window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false,
     });
     scrollMotionRef.current = motion;
 
     return () => {
-      cancelAnimationFrame(initRafId);
+      if (trackingFrame !== null) cancelAnimationFrame(trackingFrame);
+      vp.removeEventListener('scroll', requestTracking);
+      pinnedPageRef.current = null;
       motion.stop();
       scrollMotionRef.current = null;
-      obs.disconnect();
-      if (window.__readerScrollObs === obs) {
+      preloadObserver.disconnect();
+      pageObserver.disconnect();
+      if (window.__readerScrollObs === preloadObserver) {
         window.__readerScrollObs = null;
       }
       pool.destroy();
@@ -1350,7 +1393,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
       const target = e.target as HTMLElement | null;
       if (
         target &&
-        (target.tagName === 'INPUT' ||
+        (target.tagName === 'INPUT' && (target as HTMLInputElement).type !== 'range' ||
           target.tagName === 'SELECT' ||
           target.tagName === 'TEXTAREA' ||
           target.isContentEditable)
@@ -1493,25 +1536,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
       if (prefs.vmode === 'scroll') {
         const sideways = prefs.rot === 90 || prefs.rot === 270;
         const invertSign = prefs.rot === 180 || prefs.rot === 90 ? -1 : 1;
-        if (
-          (!sideways && (key === 'ArrowDown' || lower === 's' || lower === 'j' || key === 'PageDown')) ||
-          (sideways && key === 'ArrowRight')
-        ) {
+        const forward = (!sideways && ['ArrowDown', 's', 'j', 'PageDown'].includes(key.length === 1 ? lower : key)) ||
+          (sideways && key === 'ArrowRight');
+        const backward = (!sideways && ['ArrowUp', 'w', 'k', 'PageUp'].includes(key.length === 1 ? lower : key)) ||
+          (sideways && key === 'ArrowLeft');
+        if (forward || backward || key === ' ') {
           e.preventDefault();
-          scrollMotionRef.current?.press((1 * invertSign) as 1 | -1);
-          return;
-        }
-        if (
-          (!sideways && (key === 'ArrowUp' || lower === 'w' || lower === 'k' || key === 'PageUp')) ||
-          (sideways && key === 'ArrowLeft')
-        ) {
-          e.preventDefault();
-          scrollMotionRef.current?.press((-1 * invertSign) as 1 | -1);
-          return;
-        }
-        if (key === ' ') {
-          e.preventDefault();
-          scrollMotionRef.current?.press((e.shiftKey ? -1 : 1) as 1 | -1);
+          if (e.repeat) return;
+          const sign = forward || (key === ' ' && !e.shiftKey) ? 1 : -1;
+          scrollKeyRef.current = e.code || e.key;
+          scrollMotionRef.current?.press((sign * invertSign) as 1 | -1);
           return;
         }
       } else {
@@ -1543,17 +1577,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-      if (
-        ['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', ' ', 'PageDown', 'PageUp', 'w', 'a', 's', 'j', 'k'].includes(
-          k
-        )
-      ) {
-        scrollMotionRef.current?.release();
-      }
+      if (scrollKeyRef.current !== (e.code || e.key)) return;
+      scrollKeyRef.current = null;
+      scrollMotionRef.current?.release();
     };
 
     const onBlur = () => {
+      scrollKeyRef.current = null;
       scrollMotionRef.current?.stop();
     };
 
@@ -1578,10 +1608,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     toggleHudVisible,
   ]);
 
-  // Wheel turning in single / spread mode + Ctrl+wheel zoom
+  // Wheel turning in paged mode and zoom controls.
   const lastWheelTurnRef = useRef<number>(0);
   const handleViewportWheel = useCallback(
-    (e: React.WheelEvent<HTMLDivElement>) => {
+    (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) {
         if (prefs.vmode !== 'scroll') {
           e.preventDefault();
@@ -1613,6 +1643,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     [prefs.vmode, prefs.fit, zoom, stepForward, stepBackward]
   );
 
+  useEffect(() => {
+    const viewport = vpRef.current;
+    if (!viewport) return;
+    viewport.addEventListener('wheel', handleViewportWheel, { passive: false });
+    return () => viewport.removeEventListener('wheel', handleViewportWheel);
+  }, [handleViewportWheel]);
+
+  useEffect(() => {
+    if (hudVisible) return;
+    const focused = document.activeElement;
+    if (focused instanceof HTMLInputElement && focused.type === 'range' &&
+        readerRootRef.current?.contains(focused)) focused.blur();
+  }, [hudVisible]);
+
+  useEffect(() => () => {
+    if (pendingCanvasClick.current !== null) clearTimeout(pendingCanvasClick.current);
+    pendingCanvasClick.current = null;
+  }, [session, prefs.vmode]);
+
   // Tap zones & drag-to-pan in single / spread mode
   const handleCanvasClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1636,21 +1685,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
       const rect = e.currentTarget.getBoundingClientRect();
       const ratioX = (e.clientX - rect.left) / Math.max(1, rect.width);
 
-      if (ratioX >= 0.32 && ratioX <= 0.68) {
-        toggleHudVisible();
-        return;
-      }
-
-      if (zoom > 1.02) return;
-
-      const isRtl = prefs.direction === 'rtl';
-      if (ratioX < 0.32) {
-        if (isRtl) stepForward();
+      if (e.detail > 1) return;
+      if (pendingCanvasClick.current !== null) clearTimeout(pendingCanvasClick.current);
+      pendingCanvasClick.current = setTimeout(() => {
+        pendingCanvasClick.current = null;
+        if (ratioX >= 0.32 && ratioX <= 0.68) {
+          toggleHudVisible();
+          return;
+        }
+        if (zoom > 1.02) return;
+        const advance = (ratioX > 0.68) === (prefs.direction !== 'rtl');
+        if (advance) stepForward();
         else stepBackward();
-      } else {
-        if (isRtl) stepBackward();
-        else stepForward();
-      }
+      }, 220);
     },
     [settingsOpen, prefs.vmode, prefs.direction, zoom, stepForward, stepBackward, toggleHudVisible]
   );
@@ -1737,20 +1784,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
   };
 
   const handleDeleteLocalBook = async () => {
-    if (!session || (session.kind !== 'zip' && session.kind !== 'dir')) return;
+    if (!session || deleting || (session.kind !== 'zip' && session.kind !== 'dir')) return;
     if (!window.confirm(`确定要从磁盘永久删除《${session.bookTitle}》吗？`)) return;
+    setDeleting(true);
     try {
-      const res = await api.deleteLocalAlbums([
-        { album_id: session.albumId, album_title: session.bookTitle },
-      ]);
+      const res = await deleteLocalBooks([{ album_id: session.albumId, album_title: session.bookTitle }]);
       if (res.deleted_count > 0) {
+        deletedSessionRef.current = session;
         showToast('本地藏书已删除', 'success');
-        exitReader();
+        if (standalone) window.location.replace('/#local');
+        else navigateBackFromOverlay('#local', (target) => target.page === 'local-detail' &&
+          (target.param === session.albumId || target.param === session.dirName || target.param === session.bookTitle));
       } else {
         showToast(res.failed_items?.[0]?.reason || '删除失败', 'error');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : '删除失败', 'error');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -1802,6 +1853,48 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     const crossVp = sideways ? viewportSize.h : viewportSize.w;
     return computeScrollCrossSize(crossVp, prefs.readingWidth);
   }, [prefs.rot, prefs.readingWidth, viewportSize]);
+
+  const scrollGeometry = useRef<{
+    dims: typeof pageDims;
+    session: ResolvedBookSession | null;
+    crossSize: number;
+    rotation: ReaderRotation;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    const previous = scrollGeometry.current;
+    scrollGeometry.current = { dims: pageDims, session, crossSize: scrollCrossAxisPx, rotation: prefs.rot };
+    const viewport = vpRef.current;
+    if (!previous || !viewport || loading || prefs.vmode !== 'scroll' || previous.session !== session ||
+        previous.rotation !== prefs.rot || previous.crossSize !== scrollCrossAxisPx) return;
+    const sideways = prefs.rot === 90 || prefs.rot === 270;
+    const reverse = prefs.rot === 90 || prefs.rot === 180;
+    const current = curPgRef.current;
+    let shift = 0;
+    for (const [key, dimension] of Object.entries(pageDims)) {
+      const index = Number(key);
+      if (reverse ? index <= current : index >= current) continue;
+      const old = previous.dims[index];
+      if (old === dimension) continue;
+      const geometry = (dim: { w: number; h: number }) => computeScrollPageGeometry({
+        naturalWidth: dim.w, naturalHeight: dim.h, crossSize: scrollCrossAxisPx, rotation: prefs.rot,
+      });
+      const before = geometry(old || { w: 800, h: 1130 });
+      const after = geometry(dimension);
+      shift += sideways ? after.outerWidth - before.outerWidth : after.outerHeight - before.outerHeight;
+    }
+    if (shift) {
+      const position = sideways ? viewport.scrollLeft : viewport.scrollTop;
+      markProgrammaticScroll();
+      if (sideways) viewport.scrollLeft += shift;
+      else viewport.scrollTop += shift;
+      const adjusted = sideways ? viewport.scrollLeft : viewport.scrollTop;
+      scrollMotionRef.current?.shift(adjusted - position);
+      if (pinnedPageRef.current && Math.abs(position - pinnedPageRef.current.position) <= 1) {
+        pinnedPageRef.current.position = adjusted;
+      }
+    }
+  }, [pageDims, session, loading, prefs.vmode, prefs.rot, scrollCrossAxisPx, markProgrammaticScroll]);
 
   return (
     <div
@@ -1954,6 +2047,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               type="button"
               id="btn-del"
               className="reader-icon-btn danger desktop-only"
+              disabled={deleting}
               onClick={handleDeleteLocalBook}
               title="删除本地藏书"
               aria-label="删除本地藏书"
@@ -2123,7 +2217,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
         } ${zoom > 1.02 ? 'is-zoomed' : ''}`}
         onClick={handleCanvasClick}
         onScroll={handleViewportScroll}
-        onWheel={handleViewportWheel}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
@@ -2132,7 +2225,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
         onTouchEnd={handleTouchEnd}
         onDoubleClick={(e) => {
           if (prefs.vmode === 'scroll') return;
-          if ((e.target as HTMLElement).closest('button')) return;
+          if ((e.target as HTMLElement).closest('button, a, input, select')) return;
+          if (pendingCanvasClick.current !== null) clearTimeout(pendingCanvasClick.current);
+          pendingCanvasClick.current = null;
           setZoom((z) => (z > 1.1 ? 1 : 2));
         }}
       >
@@ -2326,6 +2421,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             style={{
               direction: prefs.vmode !== 'scroll' && prefs.direction === 'rtl' ? 'rtl' : 'ltr',
             }}
+            onPointerUp={(e) => e.currentTarget.blur()}
             onChange={(e) => jumpToPage(Number(e.target.value) - 1)}
           />
         </div>
@@ -2441,6 +2537,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
                   className="reader-width-slider"
                   aria-label="漫画画幅宽度"
                   aria-valuetext={`${prefs.readingWidth}%`}
+                  onPointerUp={(e) => e.currentTarget.blur()}
                   onChange={(e) => setReadingWidthSmooth(Number(e.target.value))}
                 />
                 <button
@@ -2618,6 +2715,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               <button
                 type="button"
                 className="reader-sheet-item danger"
+                disabled={deleting}
                 onClick={() => {
                   setMoreSheetOpen(false);
                   void handleDeleteLocalBook();

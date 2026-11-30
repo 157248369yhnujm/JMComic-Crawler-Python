@@ -3,6 +3,11 @@ import { api, ApiError } from '../api/client';
 import type { LocalAlbum, TagSyncStatus } from '../types/models';
 import { buildAlbumTagSet, normalizeTagToken } from '../utils/tagLogic';
 import { onTaskCompleted } from './transferStore';
+import { removeRecentReading } from './bookmarkStore';
+import { pruneLocalSelection } from './selectionStore';
+import { invalidateViewCache } from './viewCacheStore';
+import { invalidateLocalCoverCache } from '../utils/coverLoader';
+import { localBookKey } from '../utils/format';
 
 export interface LibrarySnapshot {
   albums: LocalAlbum[];
@@ -98,6 +103,35 @@ function indexAlbums(albums: LocalAlbum[]) {
   return { ownedIds, albumById, totalPages, totalBytes, readCount };
 }
 
+function pruneSelections(albums: LocalAlbum[]) {
+  pruneLocalSelection(new Set(albums.map(localBookKey)));
+}
+
+export async function deleteLocalBooks(books: Array<{ album_id?: string; album_title?: string }>) {
+  const result = await api.deleteLocalAlbums(books);
+  if (!result.deleted_count) return result;
+  const deleted: Array<{ album_id?: string | null; album_title?: string; directory?: string | null }> =
+    result.deleted_items ?? (result.deleted_count === books.length ? books : []);
+  const ids = new Set(deleted.flatMap((book) => book.album_id ? [book.album_id] : []));
+  const directories = new Set(deleted.flatMap((book) => book.directory ? [book.directory] : []));
+  const unnamedTitles = new Set(deleted.flatMap((book) => !book.album_id && book.album_title ? [book.album_title] : []));
+  for (const id of ids) invalidateLocalCoverCache(id);
+  removeRecentReading((entry) => {
+    if (entry.id && ids.has(entry.id)) return true;
+    const dir = entry.dir || '';
+    return directories.has(dir) || unnamedTitles.has(dir) ||
+      (dir.startsWith('zip:') && ids.has(dir.slice(4)));
+  });
+  invalidateViewCache('random:');
+  const albums = state.albums.filter((album) => album.album_id
+    ? !ids.has(album.album_id) : !unnamedTitles.has(album.album_title));
+  state = { ...state, albums, ...indexAlbums(albums) };
+  pruneSelections(albums);
+  emit();
+  void loadLocalLibrary({ force: false });
+  return result;
+}
+
 export async function loadLocalLibrary(options: { force?: boolean } = {}): Promise<LocalAlbum[]> {
   const seq = ++requestSeq;
   if (activeAbort) {
@@ -128,6 +162,7 @@ export async function loadLocalLibrary(options: { force?: boolean } = {}): Promi
       unavailable: false,
       error: null,
     };
+    pruneSelections(albums);
     emit();
     return albums;
   } catch (err) {

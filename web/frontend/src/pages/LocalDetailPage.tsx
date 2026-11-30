@@ -7,10 +7,9 @@ import {
   Tag,
   Trash2,
 } from 'lucide-react';
-import { api } from '../api/client';
 import { BookTagModal } from '../components/BookTagModal';
 import { getUnifiedBookmark, useBookmarkVersion } from '../stores/bookmarkStore';
-import { findLocalBook, loadLocalLibrary, useLibrary } from '../stores/libraryStore';
+import { deleteLocalBooks, findLocalBook, loadLocalLibrary, useLibrary } from '../stores/libraryStore';
 import { navigate, navigateBackFromOverlay, useRoute } from '../stores/routerStore';
 import { showToast } from '../stores/toastStore';
 import {
@@ -31,10 +30,10 @@ export const LocalDetailPage: React.FC = () => {
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
-    if (!library.loadedOnce && !library.loading) {
+    if (!library.loadedOnce && !library.loading && !library.error && !library.unavailable) {
       void loadLocalLibrary({ force: false });
     }
-  }, [library.loadedOnce, library.loading]);
+  }, [library.loadedOnce, library.loading, library.error, library.unavailable]);
 
   const book = useMemo(() => findLocalBook(targetKey), [targetKey, library.albums]);
 
@@ -76,11 +75,10 @@ export const LocalDetailPage: React.FC = () => {
     }
     setDeleting(true);
     try {
-      const res = await api.deleteLocalAlbums([
+      const res = await deleteLocalBooks([
         { album_id: book.album_id || undefined, album_title: book.album_title || book.title },
       ]);
       if (res.deleted_count > 0) {
-        await loadLocalLibrary({ force: false });
         showToast('已从本地书架删除', 'success');
         navigate('#local');
       } else {
@@ -99,6 +97,20 @@ export const LocalDetailPage: React.FC = () => {
         <div className="folio-state-block">
           <div className="folio-spinner" />
           <p>正在调取馆藏档案…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!book && (library.error || library.unavailable)) {
+    return (
+      <div className="folio-page colophon-detail-page">
+        <div className="folio-empty-monograph" role="alert">
+          <h3>本地书架未能读取</h3>
+          <p>{library.error || '书架数据库不可用'}</p>
+          <button type="button" className="folio-btn primary" onClick={() => void loadLocalLibrary()}>
+            重试
+          </button>
         </div>
       </div>
     );
@@ -277,13 +289,14 @@ export const LocalDetailPage: React.FC = () => {
             </div>
             <div className="chapter-cards-grid">
               {chapters.map((ch, idx) => {
-                const count = book.chapter_counts?.[ch] || book.image_count;
+                const count = book.chapter_counts?.[ch] ?? (chapters.length === 1 ? book.image_count : 0);
                 const isBookmarkChap = bookmark?.chapter === ch;
                 return (
                   <button
                     key={ch}
                     type="button"
                     className={`chapter-entry-card ${isBookmarkChap ? 'is-active' : ''}`}
+                    disabled={!book.local_available || count === 0}
                     onClick={() => navigate(localReaderHref(book, ch))}
                   >
                     <div className="chapter-entry-main">

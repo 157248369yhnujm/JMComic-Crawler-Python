@@ -13,7 +13,7 @@ import {
   toggleOnlineSelect,
   useSelection,
 } from '../stores/selectionStore';
-import { getViewCache, setViewCache } from '../stores/viewCacheStore';
+import { getViewCache, invalidateViewCache, setViewCache } from '../stores/viewCacheStore';
 import type { SearchItem, SearchPageData } from '../types/models';
 import { localReaderHref } from '../utils/format';
 
@@ -52,25 +52,33 @@ export const RankingPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const pageSizes = useRef(new Map<string, number>());
+  const scope = `ranking:${rankType}|${category}`;
+  const cacheKey = `${scope}|${page}`;
 
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     document.title = '风向榜单 · 帙 FOLIO';
-    syncOnlineSelectionScope('ranking');
   }, []);
+
+  useEffect(() => syncOnlineSelectionScope(scope), [scope]);
 
   useEffect(() => {
     abortRef.current?.abort();
-    const cacheKey = `ranking:${rankType}|${category}|${page}`;
-    if (refreshTick === 0) {
-      const cached = getViewCache<SearchPageData>(cacheKey);
-      if (cached) {
-        setData(cached);
-        setLoading(false);
-        setError(null);
-        return;
+    const cached = getViewCache<SearchPageData>(cacheKey);
+    const recordPageSize = (result: SearchPageData) => {
+      if (result.page_size) pageSizes.current.set(scope, result.page_size);
+      else if (result.page_count > page && result.items.length) {
+        pageSizes.current.set(scope, Math.max(pageSizes.current.get(scope) || 0, result.items.length));
       }
+    };
+    if (cached) {
+      recordPageSize(cached);
+      setData(cached);
+      setLoading(false);
+      setError(null);
+      return;
     }
 
     const controller = new AbortController();
@@ -82,6 +90,7 @@ export const RankingPage: React.FC = () => {
       .getRanking(rankType, page, category, { signal: controller.signal })
       .then((res) => {
         if (controller.signal.aborted) return;
+        recordPageSize(res);
         setViewCache(cacheKey, res);
         setData(res);
         setLoading(false);
@@ -95,7 +104,7 @@ export const RankingPage: React.FC = () => {
       });
 
     return () => controller.abort();
-  }, [rankType, category, page, refreshTick]);
+  }, [cacheKey, scope, rankType, category, page, refreshTick]);
 
   const updateUrl = (next: { type?: string; category?: string; page?: number }) => {
     const t = next.type ?? rankType;
@@ -196,7 +205,10 @@ export const RankingPage: React.FC = () => {
           <button
             type="button"
             className="folio-btn subtle sm"
-            onClick={() => setRefreshTick((t) => t + 1)}
+            onClick={() => {
+                invalidateViewCache(cacheKey);
+                setRefreshTick((t) => t + 1);
+              }}
           >
             重新加载
           </button>
@@ -219,7 +231,9 @@ export const RankingPage: React.FC = () => {
               const localBook = owned ? library.albumById.get(aid) : undefined;
               const bm = getUnifiedBookmark({ albumId: aid });
               const rankNum =
-                rankType !== 'latest' ? (page - 1) * items.length + idx + 1 : undefined;
+                rankType !== 'latest' ? (page - 1) * (data?.page_size ?? pageSizes.current.get(scope) ??
+                  (data && page === data.page_count ? Math.ceil((data.total - items.length) / Math.max(1, page - 1)) : items.length))
+                  + idx + 1 : undefined;
 
               return (
                 <FolioCard

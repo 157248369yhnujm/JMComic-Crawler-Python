@@ -368,7 +368,8 @@ class LibraryDB(TagManagerMixin):
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def list_albums_with_chapters(self, sort_by: str = "updated_at", sort_order: str = "DESC") -> list[dict]:
+    def list_albums_with_chapters(self, sort_by: str = "updated_at", sort_order: str = "DESC",
+                                  *, download_dir: str | None = None) -> list[dict]:
         """返回带章节聚合信息的 album 列表，等效于旧的 _list_local_albums。"""
         albums = self.list_albums(sort_by, sort_order)
         # 标签一次查全表聚合，避免逐本 N+1 查询
@@ -376,6 +377,7 @@ class LibraryDB(TagManagerMixin):
         archive_first = {row[0] for row in self._get_conn().execute(
             'SELECT album_id FROM web_download_coverage WHERE prefers_archive=1'
         )}
+        root = os.path.realpath(download_dir) if download_dir else None
         for album in albums:
             album.update(tag_data.get(album["album_id"], {"tags": [], "tag_details": [], "tag_search": []}))
             chapters = self.list_chapters(album["album_id"])
@@ -395,14 +397,17 @@ class LibraryDB(TagManagerMixin):
             # 解决"zip_delete_after=true 后 [JMxxx] 目录被删,DB 里仍残留 ghost path,
             # 导致 zip_only 算成 False,出现 '📦+📁' 假态"的问题。
             raw_dir = album.get("album_dir") or ""
-            effective_dir = raw_dir if (raw_dir and os.path.isdir(raw_dir)) else ""
+            effective_dir = raw_dir if (raw_dir and os.path.isdir(raw_dir) and not os.path.islink(raw_dir)
+                                        and (root is None or os.path.dirname(os.path.realpath(raw_dir)) == root)) else ""
             album["album_dir_effective"] = effective_dir
 
             # 派生 has_zip / zip_only:全部基于 effective_dir 算,
             # ghost path 不会让"已删除的目录"误显示成"还存在"
             zip_path = album.get("zip_path") or ""
             # has_zip 必须校验文件真实存在：外部删了 zip 后不显示"📦 假态"
-            album["has_zip"] = bool(zip_path) and os.path.isfile(zip_path)
+            album["has_zip"] = bool(zip_path and os.path.isfile(zip_path) and not os.path.islink(zip_path)
+                                    and (root is None or os.path.dirname(os.path.realpath(zip_path))
+                                         == os.path.join(root, 'zip')))
             album["zip_only"] = album["has_zip"] and not effective_dir
             album["local_available"] = bool(effective_dir or album["has_zip"])
             album["prefer_zip"] = album["has_zip"] and (album["zip_only"] or album["album_id"] in archive_first)

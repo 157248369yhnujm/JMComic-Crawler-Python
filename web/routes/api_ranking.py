@@ -114,6 +114,9 @@ def get_ranking(rank_type):
         data = serialize_page(page, requested_page=page_num)
         data['current_page'] = page_num
         data['rank_type'] = rank_type
+        page_size = getattr(page, 'page_size', None)
+        if type(page_size) is int and page_size > 0:
+            data['page_size'] = page_size
 
         return jsonify({"success": True, "data": data})
     except Exception as e:

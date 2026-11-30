@@ -245,8 +245,8 @@ export const api = {
     });
   },
 
-  getSettings() {
-    return request<UserSettings>('/api/settings');
+  getSettings(options: RequestOptions = {}) {
+    return request<UserSettings>('/api/settings', options);
   },
 
   updateSettings(settings: Partial<UserSettings>) {
@@ -308,6 +308,7 @@ export const api = {
   deleteLocalAlbums(albums: Array<{ album_id?: string; album_title?: string }>) {
     return request<{
       deleted_count: number;
+      deleted_items?: Array<{ album_id?: string | null; album_title?: string; directory?: string | null }>;
       failed_count: number;
       failed_items: Array<{ item: string; reason: string }>;
     }>('/api/local/delete', {
