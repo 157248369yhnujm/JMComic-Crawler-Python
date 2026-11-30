@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=yes" />
+  <meta name="theme-color" content="#f4f0e8" id="meta-theme-color" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="format-detection" content="telephone=no" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23161513'/%3E%3Cpath d='M9 7h4v18H9zm6 0h3.5v18H15zm5.2 1.2 3.3-.8 3.2 16.8-3.3.8z' fill='%23F2EEE7'/%3E%3Ccircle cx='25' cy='8' r='2.5' fill='%23C43B28'/%3E%3C/svg%3E" />
+  <title>帙 · FOLIO 私人漫画典藏馆</title>
+  <script>
+    (function () {
+      if (location.pathname === '/static/index.html') {
+        history.replaceState(history.state, '', '/' + location.search + location.hash);
+      }
+      var root = document.documentElement;
+      var media = window.matchMedia('(prefers-color-scheme: dark)');
+      var mode = null;
+      try { mode = localStorage.getItem('jm_theme_mode'); } catch (e) {}
+      if (mode !== 'light' && mode !== 'dark') mode = 'auto';
+      var resolved = mode === 'auto' ? (media.matches ? 'dark' : 'light') : mode;
+      root.dataset.theme = resolved;
+      var meta = document.getElementById('meta-theme-color');
+      if (meta) meta.setAttribute('content', resolved === 'dark' ? '#0b0b0d' : '#f4f0e8');
+    })();
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

@@ -1,0 +1,116 @@
+:root,
+html[data-theme='light'] {
+  color-scheme: light;
+
+  /* Raw Washi & Warm Limestone Surfaces */
+  --bg-canvas: #f4f0e8;
+  --bg-elevated: #faf8f3;
+  --bg-subtle: #ebe5d9;
+  --bg-sunken: #e4ddcf;
+  --bg-glass: rgba(248, 245, 238, 0.82);
+  --bg-glass-heavy: rgba(250, 248, 243, 0.94);
+
+  /* Sumi Ink & Graphite Typography */
+  --ink-primary: #171513;
+  --ink-secondary: #544f47;
+  --ink-muted: #878075;
+  --ink-on-dark: #f5f2eb;
+
+  /* Architectural Hairlines */
+  --border-hairline: rgba(23, 21, 19, 0.085);
+  --border-strong: rgba(23, 21, 19, 0.16);
+  --border-focus: rgba(196, 59, 40, 0.48);
+
+  /* Cinnabar Seal & Antiqued Brass Accents */
+  --accent-seal: #c43b28;
+  --accent-seal-hover: #ae3120;
+  --accent-seal-soft: rgba(196, 59, 40, 0.10);
+  --accent-brass: #8d6b35;
+  --accent-brass-soft: rgba(141, 107, 53, 0.12);
+  --accent-jade: #2b6e53;
+  --accent-jade-soft: rgba(43, 110, 83, 0.11);
+
+  /* Tactile Bookbinding & Gallery Shadows */
+  --shadow-card:
+    0 1px 2px rgba(20, 17, 13, 0.06),
+    0 8px 22px -6px rgba(20, 17, 13, 0.12);
+  --shadow-card-hover:
+    0 4px 10px rgba(20, 17, 13, 0.09),
+    0 20px 38px -10px rgba(20, 17, 13, 0.22);
+  --shadow-float:
+    0 12px 40px -8px rgba(18, 15, 12, 0.18),
+    0 0 0 1px rgba(23, 21, 19, 0.08);
+  --book-fore-edge: #dfd8ca;
+  --book-fore-line: rgba(23, 21, 19, 0.14);
+}
+
+html[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Calibrated Neutral Gallery Obsidian */
+  --bg-canvas: #0b0b0d;
+  --bg-elevated: #131316;
+  --bg-subtle: #1a1a1f;
+  --bg-sunken: #070709;
+  --bg-glass: rgba(16, 16, 19, 0.80);
+  --bg-glass-heavy: rgba(20, 20, 24, 0.94);
+
+  /* Bone Ivory & Brushed Pewter Typography */
+  --ink-primary: #f2eee7;
+  --ink-secondary: #a29c92;
+  --ink-muted: #69645c;
+  --ink-on-dark: #f5f2eb;
+
+  /* Specular Gallery Hairlines */
+  --border-hairline: rgba(255, 248, 236, 0.08);
+  --border-strong: rgba(255, 248, 236, 0.16);
+  --border-focus: rgba(226, 82, 61, 0.55);
+
+  /* Luminous Vermilion & Champagne Brass */
+  --accent-seal: #e2523d;
+  --accent-seal-hover: #ee624d;
+  --accent-seal-soft: rgba(226, 82, 61, 0.15);
+  --accent-brass: #d2ae74;
+  --accent-brass-soft: rgba(210, 174, 116, 0.14);
+  --accent-jade: #47a77e;
+  --accent-jade-soft: rgba(71, 167, 126, 0.15);
+
+  --shadow-card:
+    0 2px 5px rgba(0, 0, 0, 0.45),
+    0 12px 28px -8px rgba(0, 0, 0, 0.65);
+  --shadow-card-hover:
+    0 8px 18px rgba(0, 0, 0, 0.55),
+    0 24px 48px -10px rgba(0, 0, 0, 0.82);
+  --shadow-float:
+    0 20px 56px -10px rgba(0, 0, 0, 0.78),
+    0 0 0 1px rgba(255, 248, 236, 0.10);
+  --book-fore-edge: #2c2a27;
+  --book-fore-line: rgba(255, 255, 255, 0.12);
+}
+
+:root {
+  /* Editorial Typography Families */
+  --font-display:
+    'Newsreader Variable', 'Noto Serif CJK SC', 'Source Han Serif SC',
+    'Songti SC', Georgia, serif;
+  --font-sans:
+    'Plus Jakarta Sans Variable', 'Noto Sans CJK SC', 'Source Han Sans SC',
+    'PingFang SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono:
+    'JetBrains Mono Variable', 'Noto Sans Mono CJK SC', ui-monospace,
+    SFMono-Regular, Menlo, monospace;
+
+  /* Physics & Rhythm */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snappy: cubic-bezier(0.2, 0, 0, 1);
+  --masthead-h: 60px;
+  --page-pad-x: clamp(16px, 3.6vw, 52px);
+  --max-stage-w: 1640px;
+
+  /* Radii — Restrained Monograph Geometry */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+}

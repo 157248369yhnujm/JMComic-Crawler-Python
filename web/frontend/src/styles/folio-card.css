@@ -1,0 +1,385 @@
+/* ==================== Responsive Folio Book Grids ==================== */
+.folio-grid {
+  display: grid;
+  gap: 26px 20px;
+  align-items: start;
+  min-width: 0;
+}
+
+.folio-grid.density-large {
+  grid-template-columns: repeat(auto-fill, minmax(224px, 1fr));
+  gap: 32px 24px;
+}
+
+.folio-grid.density-normal {
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 26px 20px;
+}
+
+.folio-grid.density-compact {
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 20px 14px;
+}
+
+@media (max-width: 640px) {
+  .folio-grid.density-large {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px 12px;
+  }
+
+  .folio-grid.density-normal {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px 12px;
+  }
+
+  .folio-grid.density-compact {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px 10px;
+  }
+}
+
+/* ==================== Physical Monograph Volume Card ==================== */
+.folio-volume {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  cursor: pointer;
+  min-width: 0;
+  position: relative;
+  user-select: none;
+}
+
+.folio-cover-stage {
+  position: relative;
+  aspect-ratio: 5 / 7;
+  width: 100%;
+  border-radius: 3px 6px 6px 3px;
+  background: var(--bg-subtle);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  transition:
+    transform 0.34s var(--ease-spring),
+    box-shadow 0.34s var(--ease-spring);
+}
+
+/* Multi-chapter anthology stacked paper fore-edge */
+.folio-volume.is-anthology .folio-cover-stage {
+  box-shadow:
+    2px 2px 0 var(--book-fore-edge),
+    3px 3px 0 var(--book-fore-line),
+    5px 5px 0 var(--book-fore-edge),
+    var(--shadow-card);
+}
+
+.folio-volume:hover .folio-cover-stage {
+  transform: translateY(-4px);
+  box-shadow: var(--shadow-card-hover);
+}
+
+.folio-volume.is-selected .folio-cover-stage {
+  outline: 2.5px solid var(--accent-seal);
+  outline-offset: 2px;
+}
+
+/* Shimmer Washi Ground before cover resolves */
+.folio-cover-placeholder {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    var(--bg-subtle) 25%,
+    var(--bg-elevated) 48%,
+    var(--bg-subtle) 72%
+  );
+  background-size: 220% 100%;
+  animation: folio-shimmer 1.8s ease-in-out infinite;
+}
+
+@keyframes folio-shimmer {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+.folio-cover-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0;
+  transition:
+    opacity 0.28s ease,
+    transform 0.55s var(--ease-spring);
+}
+
+.folio-cover-img.loaded {
+  opacity: 1;
+}
+
+.folio-volume:hover .folio-cover-img.loaded {
+  transform: scale(1.028);
+}
+
+/* Realistic Sewn Bookbinding Spine Crease & Inner Rim */
+.folio-spine-crease {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.34) 0%,
+    rgba(255, 255, 255, 0.22) 2.2%,
+    rgba(0, 0, 0, 0.16) 4.4%,
+    rgba(255, 255, 255, 0.06) 6.2%,
+    transparent 9.5%
+  );
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.11);
+}
+
+/* Vermilion Bookmark Ribbon */
+.folio-bookmark-ribbon {
+  position: absolute;
+  top: 0;
+  right: 11px;
+  width: 11px;
+  height: 22px;
+  background: var(--accent-seal);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 78%, 0 100%);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  z-index: 3;
+}
+
+/* Rank Numeral Seal */
+.folio-rank-seal {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  font-family: var(--font-display);
+  font-size: 0.86rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(14, 14, 16, 0.76);
+  color: #f4f0e8;
+  backdrop-filter: blur(8px);
+}
+
+.folio-rank-seal.top-tier {
+  background: var(--accent-seal);
+  color: #fff;
+}
+
+/* Local Ownership Brass Seal */
+.folio-owned-seal {
+  position: absolute;
+  bottom: 8px;
+  left: 10px;
+  z-index: 3;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(18, 17, 15, 0.80);
+  color: #e4c58c;
+  border: 1px solid rgba(210, 174, 116, 0.42);
+  backdrop-filter: blur(6px);
+  transition: opacity 0.18s ease;
+}
+
+.folio-volume:hover .folio-owned-seal {
+  opacity: 0;
+}
+
+/* Selection Seal Checkbox */
+.folio-select-check {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+  z-index: 5;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  background: rgba(16, 16, 18, 0.62);
+  border: 1.5px solid rgba(255, 255, 255, 0.65);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transform: scale(0.92);
+  transition: opacity 0.16s ease, transform 0.16s ease, background-color 0.16s ease;
+}
+
+.folio-volume:hover .folio-select-check,
+.folio-select-check.checked,
+.folio-select-check.force-show {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.folio-select-check.checked {
+  background: var(--accent-seal);
+  border-color: var(--accent-seal);
+}
+
+/* Hover & Touch Micro-Actions */
+.folio-card-actions {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  opacity: 0;
+  transform: translateY(5px);
+  transition:
+    opacity 0.2s var(--ease-spring),
+    transform 0.2s var(--ease-spring);
+}
+
+.folio-volume:hover .folio-card-actions,
+.folio-volume:focus-within .folio-card-actions {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* On coarse pointer (touch devices), keep favorite removal & read accessible without hover! */
+@media (hover: none) {
+  .folio-card-actions {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.folio-micro-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 27px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: rgba(16, 16, 19, 0.82);
+  color: #f6f3ec;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(10px);
+  font-size: 0.72rem;
+  font-weight: 560;
+  transition: background-color 0.15s ease, transform 0.15s ease;
+}
+
+.folio-micro-btn:hover {
+  background: rgba(28, 28, 32, 0.95);
+  transform: scale(1.03);
+}
+
+.folio-micro-btn.primary {
+  background: var(--accent-seal);
+  border-color: transparent;
+  color: #fff;
+}
+
+.folio-micro-btn.danger:hover {
+  background: var(--accent-seal);
+  border-color: transparent;
+}
+
+/* Cover Error State */
+.folio-cover-error {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  font-size: 0.75rem;
+}
+
+/* Bottom Reading Progress Hairline on Cover */
+.folio-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(0, 0, 0, 0.35);
+  z-index: 4;
+}
+
+.folio-progress-fill {
+  height: 100%;
+  background: var(--accent-seal);
+}
+
+/* Archival Colophon Slip Underneath Volume */
+.folio-colophon {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 0 2px;
+}
+
+.folio-title {
+  font-size: 0.87rem;
+  font-weight: 580;
+  line-height: 1.36;
+  color: var(--ink-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  transition: color 0.15s ease;
+}
+
+.folio-volume:hover .folio-title {
+  color: var(--accent-seal);
+}
+
+.folio-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.70rem;
+  color: var(--ink-muted);
+}
+
+.folio-meta-primary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folio-meta-num {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Skeleton Card */
+.folio-skeleton-card {
+  aspect-ratio: 5 / 7;
+  border-radius: 4px 6px 6px 4px;
+  background: linear-gradient(
+    110deg,
+    var(--bg-subtle) 25%,
+    var(--bg-elevated) 48%,
+    var(--bg-subtle) 72%
+  );
+  background-size: 220% 100%;
+  animation: folio-shimmer 1.6s ease-in-out infinite;
+}

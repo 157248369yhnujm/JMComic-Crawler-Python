@@ -1,0 +1,338 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  margin: 0;
+  padding: 0;
+  font-size: 16px;
+  -webkit-text-size-adjust: 100%;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: clip;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100dvh;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  line-height: 1.55;
+  overflow-x: clip;
+  transition:
+    background-color 0.28s var(--ease-spring),
+    color 0.22s ease;
+}
+
+/* Subtle Matte Paper Grain Overlay */
+body:not(.reader-active)::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 0.022;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.46;
+}
+
+:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--accent-seal-soft);
+  color: var(--accent-seal);
+}
+
+/* Custom Whisper Scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
+}
+
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 16px;
+  z-index: 2000;
+  padding: 8px 14px;
+  background: var(--ink-primary);
+  color: var(--bg-canvas);
+  border-radius: var(--radius-sm);
+  font-size: 0.85rem;
+}
+
+.skip-link:focus {
+  top: 12px;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* Editorial Shared Atoms */
+.colophon-kicker {
+  font-family: var(--font-mono);
+  font-size: 0.70rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+
+.section-kicker {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--accent-brass);
+  margin-bottom: 3px;
+}
+
+/* Tactile Studio Buttons */
+.folio-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 38px;
+  padding: 0 16px;
+  border-radius: var(--radius-sm);
+  font-size: 0.86rem;
+  font-weight: 560;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transition:
+    transform 0.18s var(--ease-spring),
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.folio-btn:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.folio-btn.sm {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 0.80rem;
+  gap: 5px;
+}
+
+.folio-btn.lg {
+  height: 44px;
+  padding: 0 22px;
+  font-size: 0.92rem;
+  gap: 8px;
+}
+
+.folio-btn.full-width {
+  width: 100%;
+}
+
+.folio-btn.primary {
+  background: var(--ink-primary);
+  color: var(--bg-canvas);
+}
+
+.folio-btn.primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.folio-btn.seal-cta {
+  background: var(--accent-seal);
+  color: #fffaf5;
+  box-shadow: 0 6px 20px -6px rgba(196, 59, 40, 0.5);
+}
+
+.folio-btn.seal-cta:hover:not(:disabled) {
+  background: var(--accent-seal-hover);
+  transform: translateY(-1px);
+}
+
+.folio-btn.subtle {
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-hairline);
+}
+
+.folio-btn.subtle:hover:not(:disabled),
+.folio-btn.subtle.active {
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+}
+
+.folio-btn.ghost {
+  background: transparent;
+  color: var(--ink-secondary);
+}
+
+.folio-btn.ghost:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+}
+
+.folio-btn.glass-light {
+  background: rgba(255, 252, 246, 0.14);
+  color: #f8f5ee;
+  border: 1px solid rgba(255, 252, 246, 0.24);
+  backdrop-filter: blur(12px);
+}
+
+.folio-btn.glass-light:hover:not(:disabled) {
+  background: rgba(255, 252, 246, 0.22);
+}
+
+.folio-btn.danger {
+  background: var(--accent-seal);
+  color: #fff;
+}
+
+.folio-btn.danger-outline {
+  background: transparent;
+  color: var(--accent-seal);
+  border: 1px solid var(--accent-seal-soft);
+}
+
+.folio-btn.danger-outline:hover:not(:disabled) {
+  background: var(--accent-seal-soft);
+  border-color: var(--accent-seal);
+}
+
+.folio-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.78rem;
+  color: var(--ink-secondary);
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.folio-link-btn:hover {
+  color: var(--ink-primary);
+  background: var(--bg-subtle);
+}
+
+.folio-link-btn.danger {
+  color: var(--accent-seal);
+}
+
+/* Spinner & Animations */
+.folio-spinner {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent-seal);
+  animation: folio-spin 0.75s linear infinite;
+}
+
+.spin-slow {
+  animation: folio-spin 1.1s linear infinite;
+}
+
+@keyframes folio-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes folio-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Switch Toggle */
+.folio-switch {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-strong);
+  transition: background-color 0.2s ease;
+}
+
+.folio-switch i {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--ink-primary);
+  transition: transform 0.22s var(--ease-spring), background-color 0.2s ease;
+}
+
+.folio-switch.on {
+  background: var(--accent-seal);
+  border-color: var(--accent-seal);
+}
+
+.folio-switch.on i {
+  transform: translateX(16px);
+  background: #fff;
+}
