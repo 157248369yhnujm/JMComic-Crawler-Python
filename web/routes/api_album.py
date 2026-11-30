@@ -2,7 +2,7 @@
 
 import logging
 
-from flask import Blueprint, current_app, jsonify
+from flask import Blueprint, current_app, jsonify, request
 
 from services import jm_client_manager
 from utils.responses import err
@@ -26,7 +26,7 @@ def get_album(jm_id):
         return err(str(error), 400, 'INVALID_ID')
     try:
         db = current_app.config.get('library_db')
-        cached = db.get_album_cache(jm_id) if db else None
+        cached = db.get_album_cache(jm_id) if db and request.args.get('refresh') != '1' else None
         if cached:
             return jsonify({"success": True, "data": cached})
 

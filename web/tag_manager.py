@@ -41,7 +41,8 @@ ALIASES = {clean_text(alias).casefold(): (name, category)
            for name, (category, aliases) in _GROUPS.items() for alias in [name, *aliases]}
 PREFIXES = {'作者': 'author', 'author': 'author', 'artist': 'author',
             '汉化组': 'group', '漢化組': 'group', '翻译组': 'group', '翻譯組': 'group',
-            '原作': 'work', '角色': 'character', '类型': 'type', '類型': 'type', '题材': 'theme', '題材': 'theme'}
+            '类型': 'type', '類型': 'type', '作品類型': 'type', '題材': 'theme', '語言': 'language',
+            **{label: category for category, label in CATEGORIES.items() if category != 'other'}}
 NOISE = {'', '-', '--', '?', '??', '???', '无', '無', '未知', '暂无', '暫無', '未分类', '未分類', 'null', 'none', 'n/a', 'unknown', 'test', '测试', '測試'}
 
 def normalize_tag(raw):
@@ -188,6 +189,10 @@ class TagManagerMixin:
         result = projections.get(album_id, {'tags': [], 'tag_details': [], 'tag_search': []}).copy()
         result['all_tags'] = [t for t in catalog if not t['hidden']]
         result['manual_tags'] = self.get_album_tags(album_id, 'manual')
+        rules = self._tag_rules()
+        result['manual_tags_canonical'] = sorted({
+            self._resolve_tag(tag, rules)[0] for tag in result['manual_tags']
+        })
         result['raw_tags'] = [dict(r) for r in self._get_conn().execute(
             'SELECT tag_name, source FROM tag_originals WHERE album_id=? ORDER BY source, tag_name', (album_id,))]
         return result
@@ -211,24 +216,34 @@ class TagManagerMixin:
                 rule = dict(rules.get(name, {'target': None, 'category': None, 'hidden': None}))
                 if action in ('rename', 'merge'):
                     validate_tags([body.get('target')], 'target')
-                    # Preserve the chosen spelling; normalization applies to raw input only.
-                    target = clean_text(body['target'])
+                    raw_target = body['target']
+                    target = clean_text(raw_target)
                     validate_tags([target], 'target')
                     existing = {t['name'] for t in self.tag_snapshot()[1]}
-                    if action == 'rename' and (target in rules or self._resolve_tag(target, rules)[0] in existing) and target != name:
-                        raise ValueError('名称已存在，请使用合并')
+                    resolved_target = self._resolve_tag(raw_target, rules)[0]
                     if action == 'merge':
+                        target = resolved_target
                         if target not in existing:
                             raise ValueError('请选择已有的目标标签')
-                    if target == name or self._resolve_tag(target, rules)[0] == name:
-                        raise ValueError('不能合并到自身或同义标签')
+                        if target == name:
+                            raise ValueError('不能合并到自身或同义标签')
+                    else:
+                        normalized_target = normalize_tag(target)[0]
+                        if '：' in normalized_target:
+                            target = normalized_target
+                        resolved_target = self._resolve_tag(target, rules)[0]
+                        case_only = target != name and target.casefold() == name.casefold()
+                        if target == name or (resolved_target == name and not case_only):
+                            raise ValueError('不能合并到自身或同义标签')
+                        if resolved_target != name and (target in rules or resolved_target in existing):
+                            raise ValueError('名称已存在，请使用合并')
                     rule['target'] = target
                     if action == 'rename':
                         _, category, hidden, _ = self._resolve_tag(name, rules)
                         conn.execute('INSERT OR REPLACE INTO tag_rules VALUES (?, NULL, ?, ?)',
                                      (target, category, int(hidden)))
                         normalized_target = normalize_tag(target)[0]
-                        if normalized_target != target:
+                        if normalized_target not in (name, target):
                             conn.execute('INSERT OR REPLACE INTO tag_rules VALUES (?, ?, NULL, NULL)',
                                          (normalized_target, target))
                 elif action == 'update':

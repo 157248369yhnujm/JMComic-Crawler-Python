@@ -16,8 +16,9 @@ logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(message)s', date
 _log = logging.getLogger('migrate')
 
 # 确保 web 包可导入
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), 'src'))
+web_dir = os.path.dirname(os.path.abspath(__file__))
+project_dir = os.path.dirname(web_dir)
+sys.path[:0] = [web_dir, project_dir, os.path.join(project_dir, 'src')]
 
 from web.db import get_db
 

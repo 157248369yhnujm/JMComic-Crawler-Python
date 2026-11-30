@@ -1,7 +1,7 @@
 """后台下载任务管理器 — 通过自定义 JmDownloader 子类追踪进度"""
 
-import json
 import uuid
+import re
 import threading
 import time
 import os
@@ -13,6 +13,9 @@ from shutil import rmtree
 from download_storage import prepare_download, publish_download, staging_path
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Callable, List
+
+from config import DEFAULT_SETTINGS
+from utils.upstream import parse_id
 
 _log = logging.getLogger('web.download_manager')
 
@@ -44,24 +47,17 @@ def _emit_event(task, event_type: str):
         "status": task.status,
         "jm_id": task.jm_id,
         "kind": task.type,
+        "created_at": task.created_at,
         "ts": time.time(),
     }
-    if event_type == 'progress':
-        payload["progress"] = {
-            "current_photo": task.progress.current_photo,
-            "total_photos": task.progress.total_photos,
-            "current_image": task.progress.current_image,
-            "total_images": task.progress.total_images,
-            "current_photo_name": task.progress.current_photo_name,
-            "album_title": task.progress.album_title,
-            "percentage": round(task.progress.percentage, 1),
-            "downloaded_mb": round(task.progress.downloaded_mb, 2),
-            "total_mb": round(task.progress.total_mb, 2),
-            "download_speed": task.progress.download_speed,
-        }
-    elif event_type == 'status':
-        payload["save_path"] = task.save_path
-        payload["error"] = task.error
+    if event_type in ('progress', 'status'):
+        payload["progress"] = task.progress_snapshot()
+    if event_type == 'status':
+        payload.update(save_path=task.save_path, error=task.error, extras=task.extras)
+    _dispatch_event(payload)
+
+
+def _dispatch_event(payload):
     with _subscribers_lock:
         subs = list(_progress_subscribers)
     for cb in subs:
@@ -99,13 +95,16 @@ class DownloadTask:
     start_time: float = 0.0
     end_time: float = 0.0
     extras: dict = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     _thread: Optional[threading.Thread] = None
-    # 速度计算用
     _last_bytes: int = 0
-    _last_time: float = 0.0
-    # 实际下载目录（由 after_image 记录，用于 ZIP 打包定位）
-    _album_dir: str = ''
+    _last_time: float = field(default_factory=time.monotonic)
+    _total_bytes: int = 0
+    _progress_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    _photo_progress: dict = field(default_factory=dict, repr=False)
+    _completed_photos: set = field(default_factory=set, repr=False)
+    _superseded: bool = False
     _root: str = ''
     _attempts: int = 0
     _publish_attempts: int = 0
@@ -125,7 +124,17 @@ class DownloadTask:
             "type": self.type,
             "jm_id": self.jm_id,
             "status": self.status,
-            "progress": {
+            "progress": self.progress_snapshot(),
+            "created_at": self.created_at,
+            "save_path": self.save_path,
+            "error": self.error,
+            "elapsed": elapsed,
+            "extras": self.extras
+        }
+
+    def progress_snapshot(self):
+        with self._progress_lock:
+            return {
                 "current_photo": self.progress.current_photo,
                 "total_photos": self.progress.total_photos,
                 "current_image": self.progress.current_image,
@@ -136,12 +145,7 @@ class DownloadTask:
                 "downloaded_mb": round(self.progress.downloaded_mb, 2),
                 "total_mb": round(self.progress.total_mb, 2),
                 "download_speed": self.progress.download_speed,
-            },
-            "save_path": self.save_path,
-            "error": self.error,
-            "elapsed": elapsed,
-            "extras": self.extras
-        }
+            }
 
 
 class DownloadCancelledException(Exception):
@@ -167,51 +171,30 @@ def _make_progress_downloader(task: DownloadTask):
         """自定义下载器：追踪进度到 DownloadTask"""
 
         def before_album(self, album):
-            task.progress.album_title = (getattr(album, 'name', '') or
-                                         getattr(album, 'title', '') or '')
-            episode_list = getattr(album, 'episode_list', [])
-            if isinstance(episode_list, list) and len(episode_list) > 0:
-                task.progress.total_photos = len(episode_list)
-            elif hasattr(album, '__len__'):
+            with task._progress_lock:
+                task.progress.album_title = getattr(album, 'name', '') or getattr(album, 'title', '')
                 task.progress.total_photos = len(album)
-            # 估算总大小（每张图约 300KB）
-            page_count = getattr(album, 'page_count', 0) or 0
-            task.progress.total_mb = page_count * 0.3
-            # 调用父类（触发插件等）
+                task.progress.total_mb = (getattr(album, 'page_count', 0) or 0) * 0.3
             super().before_album(album)
 
-        def after_album(self, album):
-            task.progress.current_photo = task.progress.total_photos
-            _emit_event(task, 'progress')
-            super().after_album(album)
-
         def before_photo(self, photo):
-            task.progress.current_photo_name = (getattr(photo, 'name', '') or
-                                                 getattr(photo, 'title', '') or '')
-            # 从 photo 的所属 album 获取标题（单章下载时 before_album 不会被调用）
-            if not task.progress.album_title:
-                album = getattr(photo, 'from_album', None)
-                if album:
-                    task.progress.album_title = (getattr(album, 'name', '') or
-                                                  getattr(album, 'title', '') or '')
-            page_arr = getattr(photo, 'page_arr', [])
-            if isinstance(page_arr, list):
-                task.progress.total_images = len(page_arr)
-            elif hasattr(photo, '__len__'):
-                task.progress.total_images = len(photo)
-            task.progress.current_image = 0
-            # 单章下载时 total_photos 可能为 0，设为 1 让进度条正常工作
-            if task.progress.total_photos == 0:
-                task.progress.total_photos = 1
-            task._last_bytes = 0
-            task._last_time = time.time()
             self._check_cancel()
+            with task._progress_lock:
+                if not task.progress.album_title:
+                    album = getattr(photo, 'from_album', None)
+                    task.progress.album_title = getattr(album, 'name', '') or getattr(album, 'title', '')
+                task.progress.total_photos = max(1, task.progress.total_photos)
+                task._photo_progress[str(photo.photo_id)] = {
+                    'name': getattr(photo, 'name', '') or getattr(photo, 'title', ''),
+                    'pages': len(photo), 'completed': set(),
+                }
             super().before_photo(photo)
 
         def after_photo(self, photo):
-            task.progress.current_photo += 1
-            self._recalc_percentage()
-            _emit_event(task, 'progress')
+            with task._progress_lock:
+                pid = str(photo.photo_id)
+                task._completed_photos.add(pid)
+                self._report_progress(pid)
             super().after_photo(photo)
 
         def before_image(self, image, img_save_path):
@@ -219,47 +202,44 @@ def _make_progress_downloader(task: DownloadTask):
             super().before_image(image, img_save_path)
 
         def after_image(self, image, img_save_path):
-            task.progress.current_image += 1
-            # 记录实际下载目录（用于 ZIP 打包时精确定位）
-            if not task._album_dir and img_save_path:
-                task._album_dir = os.path.dirname(img_save_path)
-            # 计算已下载大小
             try:
-                if os.path.exists(img_save_path):
-                    file_size = os.path.getsize(img_save_path)
-                    task._last_bytes += file_size
-            except Exception:
-                file_size = 0
-
-            task.progress.downloaded_mb = task._last_bytes / (1024 * 1024)
-
-            # 计算速度
-            now = time.time()
-            elapsed = now - task._last_time
-            if elapsed > 0.5:
-                speed = task._last_bytes / elapsed
-                if speed > 1024 * 1024:
-                    task.progress.download_speed = f'{speed / (1024 * 1024):.1f} MB/s'
-                else:
-                    task.progress.download_speed = f'{speed / 1024:.0f} KB/s'
-                task._last_bytes = 0
-                task._last_time = now
-
-            self._recalc_percentage()
-            _emit_event(task, 'progress')
+                size = os.path.getsize(img_save_path)
+            except OSError:
+                size = 0
+            with task._progress_lock:
+                pid = str(image.from_photo.photo_id)
+                chapter = task._photo_progress[pid]
+                if img_save_path not in chapter['completed']:
+                    chapter['completed'].add(img_save_path)
+                    task._total_bytes += size
+                    task._last_bytes += size
+                task.progress.downloaded_mb = task._total_bytes / (1024 * 1024)
+                now = time.monotonic()
+                elapsed = now - task._last_time
+                if elapsed >= 0.5:
+                    speed = task._last_bytes / elapsed
+                    if speed >= 1024 * 1024:
+                        task.progress.download_speed = f'{speed / (1024 * 1024):.1f} MB/s'
+                    else:
+                        task.progress.download_speed = f'{speed / 1024:.0f} KB/s'
+                    task._last_bytes = 0
+                    task._last_time = now
+                self._report_progress(pid)
             super().after_image(image, img_save_path)
 
-        def _recalc_percentage(self):
-            if task.progress.total_photos > 0:
-                photo_contrib = (task.progress.current_photo /
-                                 task.progress.total_photos) * 100
-                if task.progress.total_images > 0:
-                    image_contrib = (task.progress.current_image /
-                                     task.progress.total_images /
-                                     task.progress.total_photos) * 100
-                else:
-                    image_contrib = 0
-                task.progress.percentage = min(photo_contrib + image_contrib, 99.9)
+        def _report_progress(self, pid):
+            chapter = task._photo_progress[pid]
+            total = task.progress.total_photos
+            finished = len(task._completed_photos)
+            partial = sum(min(1, len(info['completed']) / info['pages'])
+                          for key, info in task._photo_progress.items()
+                          if key not in task._completed_photos and info['pages'])
+            task.progress.current_photo = finished
+            task.progress.current_photo_name = chapter['name']
+            task.progress.current_image = len(chapter['completed'])
+            task.progress.total_images = chapter['pages']
+            task.progress.percentage = min(99.9, (finished + partial) * 100 / total)
+            _emit_event(task, 'progress')
 
         def _check_cancel(self):
             if task.cancel_event.is_set():
@@ -293,27 +273,101 @@ class DownloadManager:
             'status': status or task.status, 'root': task._root, 'attempts': task._attempts,
             'format_options': task._format_options, 'manifest': task._manifest,
             'publish_attempts': task._publish_attempts,
-            'cancel_requested': task.cancel_event.is_set(),
+            'cancel_requested': task.cancel_event.is_set(), 'created_at': task.created_at,
         })
+
+    def publication_guard(self):
+        return self._publish_lock
+
+    @staticmethod
+    def _restored_task(task_id, record):
+        statuses = ('queued', 'pending', 'running', 'publishing', 'completed', 'failed', 'cancelled')
+        if not isinstance(task_id, str) or not re.fullmatch(r'[0-9a-f]{8}', task_id):
+            raise ValueError('Invalid journal task ID')
+        if not isinstance(record, dict) or record.get('status') not in statuses:
+            raise ValueError('Invalid journal status')
+        if record.get('type') not in ('album', 'photo'):
+            raise ValueError('Invalid journal task type')
+        task = DownloadTask(task_id, record['type'], parse_id(record['jm_id']))
+        for key in ('extras', 'format_options'):
+            if not isinstance(record.get(key, {}), dict):
+                raise ValueError(f'Invalid journal {key}')
+        task.extras = record.get('extras', {})
+        task._format_options = record.get('format_options', {})
+        task._root = record.get('root', '')
+        if not isinstance(task._root, str) or (task._root and not Path(task._root).is_absolute()):
+            raise ValueError('Invalid journal download directory')
+        task._attempts = record.get('attempts', 0)
+        task._publish_attempts = record.get('publish_attempts', 0)
+        if any(type(value) is not int or value < 0 for value in (task._attempts, task._publish_attempts)):
+            raise ValueError('Invalid journal attempt count')
+        task._manifest = record.get('manifest')
+        if task._manifest is not None:
+            if (not isinstance(task._manifest, dict) or not task._root
+                    or not {'album_id', 'title', 'directory', 'zip', 'publish_zip', 'archive_only',
+                            'pages', 'chapters', 'image_count', 'tags', 'album_complete'} <= task._manifest.keys()):
+                raise ValueError('Invalid journal manifest')
+            parse_id(task._manifest['album_id'])
+        if record['status'] == 'publishing' and task._manifest is None:
+            raise ValueError('Missing journal manifest')
+        created_at = record.get('created_at')
+        if isinstance(created_at, (int, float)) and 0 < created_at < float('inf'):
+            task.created_at = created_at
+        return task
+
+    def remove_stale_publications(self, album_id, keep=None):
+        # Called with the publication lock inside the library transaction.
+        retired = []
+        for task_id, record in self._db.load_download_tasks():
+            if keep and task_id == keep.task_id:
+                continue
+            if not isinstance(record, dict) or record.get('status') not in ('publishing', 'failed'):
+                continue
+            manifest = record.get('manifest')
+            if not isinstance(manifest, dict) or str(manifest.get('album_id')) != album_id:
+                continue
+            if keep and (record.get('root') != keep._root or
+                         (keep.type == 'photo' and (record.get('type'), record.get('jm_id'))
+                          != (keep.type, keep.jm_id))):
+                continue
+            try:
+                retired.append(self._restored_task(task_id, record))
+            except (KeyError, ValueError, TypeError):
+                _log.warning('忽略无效的过期下载记录 %s', task_id)
+            self._db.remove_download_tasks([task_id])
+        return retired
+
+    def cleanup_superseded_stages(self, tasks):
+        for journal_task in tasks:
+            with self._lock:
+                active = self._tasks.get(journal_task.task_id)
+                if active:
+                    active._superseded = True
+                    if active.task_id in self._queue:
+                        self._queue.remove(active.task_id)
+                        active.status = 'cancelled'
+                        active.end_time = time.time()
+                        _emit_event(active, 'status')
+            self._remove_stage(journal_task)
 
     def restore_tasks(self):
         if self._db is None:
             return
         with self._lock:
             for task_id, record in self._db.load_download_tasks():
+                try:
+                    task = self._restored_task(task_id, record)
+                except (KeyError, ValueError, TypeError):
+                    _log.warning('丢弃无效的下载任务记录 %s', task_id)
+                    self._db.remove_download_tasks([task_id])
+                    continue
                 status = record['status']
-                task = DownloadTask(task_id, record['type'], record['jm_id'], extras=record['extras'])
-                task._root = record['root']
-                task._attempts = record['attempts']
-                task._manifest = record['manifest']
-                task._publish_attempts = record.get('publish_attempts', 0)
-                task._format_options = record['format_options']
                 if status in ('completed', 'failed', 'cancelled'):
                     if self._remove_stage(task):
                         self._db.remove_download_tasks([task_id])
                     continue
                 self._tasks[task_id] = task
-                if record['cancel_requested']:
+                if record.get('cancel_requested'):
                     task.status = 'cancelled'
                 elif (task._publish_attempts < 2 if status == 'publishing' else task._attempts < 2):
                     task.status = 'queued'
@@ -362,7 +416,8 @@ class DownloadManager:
                 try:
                     if not task._root:
                         settings = self._settings()
-                        task._root = str(Path(settings['download_dir']).resolve())
+                        raw_dir = settings.get('download_dir') or DEFAULT_SETTINGS['download_dir']
+                        task._root = str(Path(raw_dir).resolve())
                         task._format_options = {
                             key: settings.get(key, default) for key, default in
                             (('zip_enabled', True), ('zip_delete_after', False), ('image_suffix', None))
@@ -403,7 +458,7 @@ class DownloadManager:
         import zipfile
 
         settings = self._settings()
-        download_dir = settings.get('download_dir') or ''
+        download_dir = settings.get('download_dir') or DEFAULT_SETTINGS['download_dir']
         if not download_dir or not os.path.isdir(download_dir):
             return False
         album = self._db.get_album(jm_id) if self._db else None
@@ -433,8 +488,6 @@ class DownloadManager:
             return False
 
     def _enqueue(self, kind, jm_id, extras, force: bool = False):
-        from utils.upstream import parse_id
-
         jm_id = parse_id(jm_id)
         with self._lock:
             self._update_max_parallel()
@@ -448,6 +501,7 @@ class DownloadManager:
             self._journal(task)
             self._tasks[task.task_id] = task
             self._queue.append(task.task_id)
+            _emit_event(task, 'status')
         self._try_start_next()
         return task.task_id
 
@@ -471,6 +525,16 @@ class DownloadManager:
         skipped = []
         skipped_similar = []
         failed = []
+
+        if not isinstance(jm_ids, list) or dtype not in ('album', 'photo'):
+            raise ValueError('需要 ID 数组及有效的下载类型')
+        normalized = []
+        for value in jm_ids:
+            try:
+                normalized.append(parse_id(value))
+            except ValueError as error:
+                failed.append({'album_id': str(value), 'reason': str(error)})
+        jm_ids = list(dict.fromkeys(normalized))
 
         # 相似漫画智能去重（可选开关，默认关闭；仅对 album 批量生效）
         enable_dedup = self._settings().get('dedup_similar', False) if dedup is None else bool(dedup)
@@ -511,9 +575,15 @@ class DownloadManager:
         from jmcomic.jm_deduplicate import EditionIndex, SimilarAlbum, SimilarAlbumDeduplicator, same_edition
         from services import jm_client_manager
 
-        metadata = {str(m['id']): m for m in meta or []
-                    if isinstance(m, dict) and m.get('id') is not None and m.get('name')}
-        ids = list(dict.fromkeys(map(str, jm_ids)))
+        metadata = {}
+        for entry in meta or []:
+            if not isinstance(entry, dict) or not entry.get('name'):
+                continue
+            try:
+                metadata[parse_id(entry.get('id'))] = entry
+            except ValueError:
+                continue
+        ids = list(dict.fromkeys(parse_id(value) for value in jm_ids))
         books = {}
         for aid in ids:
             if aid in metadata:
@@ -613,6 +683,8 @@ class DownloadManager:
                 images = stage / 'images'
                 images.mkdir(parents=True)
                 settings = {**self._settings(), **task._format_options, 'download_dir': str(root)}
+                settings.update({key: bool(task.extras.get(key))
+                                 for key in ('export_zip', 'export_pdf', 'export_long_img')})
                 option = build_option(settings)
                 option.decide_image_save_dir = lambda photo, ensure_exists=True: str(images)
                 downloader = _make_progress_downloader(task)
@@ -624,7 +696,10 @@ class DownloadManager:
                 if album is None:
                     album = result.client.get_album_detail(detail.album_id)
                 with self._publish_lock:
-                    manifest = prepare_download(stage, root, album, settings, self._db, task.type)
+                    manifest = prepare_download(
+                        stage, root, album, settings, self._db, task.type,
+                        photo_id=task.jm_id if task.type == 'photo' else None,
+                    )
                     with self._lock:
                         self._check_task_cancelled(task)
                         task._manifest = manifest
@@ -633,10 +708,13 @@ class DownloadManager:
                     self._publish(task, stage, root)
             else:
                 with self._publish_lock:
+                    if task._superseded:
+                        raise DownloadCancelledException('已有更新的本地版本')
                     self._publish(task, stage, root)
         except DownloadCancelledException:
             task.status = 'cancelled'
-            self._journal(task)
+            if not task._superseded:
+                self._journal(task)
         except Exception as error:
             task.status = 'failed'
             task.error = f'{type(error).__name__}: {error}'
@@ -653,7 +731,9 @@ class DownloadManager:
             try:
                 if task.status != 'failed' or task._manifest is None:
                     self._remove_stage(task)
-                _emit_event(task, 'status')
+                with self._lock:
+                    if task.task_id in self._tasks:
+                        _emit_event(task, 'status')
                 self._on_task_done()
             finally:
                 if self._db is not None:
@@ -663,8 +743,6 @@ class DownloadManager:
         manifest = task._manifest
         folder, archive, size = publish_download(stage, root, manifest)
         task.save_path = str(archive.parent if manifest['publish_zip'] else folder)
-        task.progress.album_title = manifest['title']
-        task.progress.downloaded_mb = size / (1024 * 1024)
         if self._db is not None:
             with self._db.transaction():
                 aid = manifest['album_id']
@@ -682,8 +760,12 @@ class DownloadManager:
                 self._db.set_album_tags(aid, manifest['tags'], 'site')
                 self._db.set_album_metadata(aid, manifest)
                 self._journal(task, 'completed')
-        task.progress.percentage = 100.0
-        task.status = 'completed'
+                retired = self.remove_stale_publications(aid, keep=task)
+            self.cleanup_superseded_stages(retired)
+        with task._progress_lock:
+            task.progress.album_title = manifest['title']
+            task.progress.percentage = 100.0
+            task.status = 'completed'
 
     def get_task(self, task_id: str) -> Optional[DownloadTask]:
         with self._lock:
@@ -691,7 +773,7 @@ class DownloadManager:
 
     def list_tasks(self) -> list:
         with self._lock:
-            return list(self._tasks.values())
+            return sorted(self._tasks.values(), key=lambda task: task.created_at, reverse=True)
 
     def _request_cancel(self, task):
         if task.status not in ('pending', 'queued', 'running') or task._manifest is not None:
@@ -734,7 +816,7 @@ class DownloadManager:
             stage = staging_path(task._root, task.task_id)
             if stage.exists():
                 rmtree(stage)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             _log.warning('下载任务 %s 暂存目录清理失败: %s', task.task_id, type(error).__name__)
             return False
         return True
@@ -753,4 +835,6 @@ class DownloadManager:
                 ])
             for task_id in to_remove:
                 del self._tasks[task_id]
+            if to_remove:
+                _dispatch_event({'type': 'snapshot', 'tasks': [task.to_dict() for task in self.list_tasks()]})
             return len(to_remove)

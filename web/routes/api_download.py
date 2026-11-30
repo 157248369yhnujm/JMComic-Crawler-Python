@@ -1,9 +1,22 @@
 """下载 API — 启动、状态查询、取消、历史管理"""
 
+import logging
+
 from flask import Blueprint, current_app, request, jsonify
 from utils.responses import err
 
 download_bp = Blueprint('download', __name__)
+_log = logging.getLogger(__name__)
+
+
+def _download_body():
+    body = request.get_json(silent=True) if request.is_json else {}
+    if not isinstance(body, dict):
+        raise ValueError('需要 JSON 对象')
+    extras = {key: body.get(key, False) for key in ('export_zip', 'export_pdf', 'export_long_img')}
+    if any(not isinstance(value, bool) for value in extras.values()):
+        raise ValueError('导出选项必须为布尔值')
+    return body, extras
 
 
 @download_bp.before_request
@@ -20,13 +33,10 @@ def get_manager():
 def start_album_download(jm_id):
     """启动本子下载"""
     try:
-        body = request.get_json(silent=True) or {}
-        extras = {
-            'export_zip': body.get('export_zip', False),
-            'export_pdf': body.get('export_pdf', False),
-            'export_long_img': body.get('export_long_img', False),
-        }
-        force = bool(body.get('force', False))
+        body, extras = _download_body()
+        force = body.get('force', False)
+        if not isinstance(force, bool):
+            raise ValueError('force 必须为布尔值')
         manager = get_manager()
         task_id = manager.start_album_download(jm_id, extras, force=force)
         if task_id is None:
@@ -35,42 +45,43 @@ def start_album_download(jm_id):
                 "data": {"task_id": None, "skipped": True, "message": "本本已在本地存在"}
             })
         return jsonify({"success": True, "data": {"task_id": task_id, "skipped": False}})
-    except Exception as e:
-        return jsonify({"success": False, "error": f"启动下载失败: {str(e)}"})
+    except ValueError as error:
+        return err(str(error), 400)
+    except Exception:
+        _log.exception('无法提交作品下载任务')
+        return err('启动下载失败', 500)
 
 
 @download_bp.route('/api/download/photo/<jm_id>', methods=['POST'])
 def start_photo_download(jm_id):
     """启动章节下载"""
     try:
-        body = request.get_json(silent=True) or {}
-        extras = {
-            'export_zip': body.get('export_zip', False),
-            'export_pdf': body.get('export_pdf', False),
-            'export_long_img': body.get('export_long_img', False),
-        }
+        _, extras = _download_body()
         manager = get_manager()
         task_id = manager.start_photo_download(jm_id, extras)
         return jsonify({"success": True, "data": {"task_id": task_id}})
-    except Exception as e:
-        return jsonify({"success": False, "error": f"启动下载失败: {str(e)}"})
+    except ValueError as error:
+        return err(str(error), 400)
+    except Exception:
+        _log.exception('无法提交章节下载任务')
+        return err('启动下载失败', 500)
 
 
 @download_bp.route('/api/download/batch', methods=['POST'])
 def start_batch_download():
     """批量下载"""
     try:
-        body = request.get_json(silent=True) or {}
+        body, extras = _download_body()
         jm_ids = body.get('ids', [])
         dtype = body.get('type', 'album')
-        extras = {
-            'export_zip': body.get('export_zip', False),
-            'export_pdf': body.get('export_pdf', False),
-            'export_long_img': body.get('export_long_img', False),
-        }
-
-        if not jm_ids:
-            return jsonify({"success": False, "error": "请提供要下载的ID列表"})
+        if not isinstance(jm_ids, list) or not jm_ids:
+            raise ValueError('请提供要下载的 ID 数组')
+        if dtype not in ('album', 'photo'):
+            raise ValueError('下载类型必须为 album 或 photo')
+        if body.get('dedup') is not None and not isinstance(body['dedup'], bool):
+            raise ValueError('dedup 必须为布尔值')
+        if body.get('meta') is not None and not isinstance(body['meta'], list):
+            raise ValueError('meta 必须为数组')
 
         manager = get_manager()
         task_ids, skipped, skipped_similar, failed = manager.start_batch_download(
@@ -88,8 +99,11 @@ def start_batch_download():
                 "failed_count": len(failed),
             }
         })
-    except Exception as e:
-        return jsonify({"success": False, "error": f"批量下载失败: {str(e)}"})
+    except ValueError as error:
+        return err(str(error), 400)
+    except Exception:
+        _log.exception('无法提交批量下载任务')
+        return err('批量下载失败', 500)
 
 
 @download_bp.route('/api/download/status/<task_id>', methods=['GET'])
@@ -99,7 +113,7 @@ def get_download_status(task_id):
         manager = get_manager()
         task = manager.get_task(task_id)
         if task is None:
-            return jsonify({"success": False, "error": "任务不存在"})
+            return err('任务不存在', 404)
         return jsonify({"success": True, "data": task.to_dict()})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)})
@@ -111,12 +125,10 @@ def list_downloads():
     try:
         manager = get_manager()
         tasks = manager.list_tasks()
-        # 按开始时间倒序排列
-        tasks_sorted = sorted(tasks, key=lambda t: t.start_time, reverse=True)
         return jsonify({
             "success": True,
             "data": {
-                "tasks": [t.to_dict() for t in tasks_sorted],
+                "tasks": [t.to_dict() for t in tasks],
                 "active_count": sum(1 for t in tasks if t.status in ('pending', 'queued', 'running'))
             }
         })
@@ -132,8 +144,9 @@ def cancel_download(task_id):
         success = manager.cancel_task(task_id)
         if success:
             return jsonify({"success": True, "data": {"message": "已发送取消信号"}})
-        else:
-            return jsonify({"success": False, "error": "任务不存在或已完成"})
+        if manager.get_task(task_id) is None:
+            return err('任务不存在', 404)
+        return err('任务当前无法取消', 409)
     except Exception as e:
         return jsonify({"success": False, "error": str(e)})
 
