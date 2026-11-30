@@ -1,9 +1,10 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CheckSquare, Download, Layers, X } from 'lucide-react';
 import { api } from '../api/client';
 import {
   addManyOnlineSelect,
   clearOnlineSelection,
+  getSelectionSnapshot,
   setDedupSimilar,
   useSelection,
 } from '../stores/selectionStore';
@@ -42,15 +43,24 @@ export const OnlineBatchBar: React.FC<OnlineBatchBarProps> = ({
 
   const collectAbortRef = useRef<AbortController | null>(null);
 
+  useEffect(() => () => {
+    collectAbortRef.current?.abort();
+    collectAbortRef.current = null;
+  }, []);
+  useEffect(() => {
+    collectAbortRef.current?.abort();
+  }, [selection.onlineScopeKey]);
+
   const count = selection.onlineIds.size;
-  if (count === 0 && !selection.batchMode) return null;
+  if (count === 0 && !selection.onlineBatchMode) return null;
 
   const handleSelectCurrentPage = () => {
     addManyOnlineSelect(currentItems.map(toMetaItem));
   };
 
   const handleCollectPages = async (pagesToFetch: number[]) => {
-    if (!fetchPageItems || pagesToFetch.length === 0) return;
+    if (!fetchPageItems || pagesToFetch.length === 0 || collectAbortRef.current) return;
+    const scope = selection.onlineScopeKey;
     const capped = pagesToFetch.slice(0, 50); // Safe upper bound per batch sweep
     const controller = new AbortController();
     collectAbortRef.current = controller;
@@ -62,11 +72,12 @@ export const OnlineBatchBar: React.FC<OnlineBatchBarProps> = ({
       for (const p of capped) {
         if (controller.signal.aborted) break;
         const items = await fetchPageItems(p, controller.signal);
+        if (controller.signal.aborted) break;
         for (const it of items) gathered.push(toMetaItem(it));
         done += 1;
         setCollectingProgress({ done, total: capped.length });
       }
-      if (!controller.signal.aborted && gathered.length > 0) {
+      if (!controller.signal.aborted && getSelectionSnapshot().onlineScopeKey === scope && gathered.length > 0) {
         addManyOnlineSelect(gathered);
         showToast(`已汇集 ${gathered.length} 部作品至待选列表`, 'success');
       }
@@ -75,9 +86,11 @@ export const OnlineBatchBar: React.FC<OnlineBatchBarProps> = ({
         showToast(err instanceof Error ? err.message : '拉取分页失败', 'error');
       }
     } finally {
-      collectAbortRef.current = null;
-      setCollectingProgress(null);
-      setPageModalOpen(false);
+      if (collectAbortRef.current === controller) {
+        collectAbortRef.current = null;
+        setCollectingProgress(null);
+        setPageModalOpen(false);
+      }
     }
   };
 
@@ -105,7 +118,7 @@ export const OnlineBatchBar: React.FC<OnlineBatchBarProps> = ({
       if (res.failed_count > 0) parts.push(`失败 ${res.failed_count} 部`);
 
       showToast(parts.join('，'), res.failed_count > 0 ? 'warning' : 'success', 4200);
-      clearOnlineSelection();
+      if (getSelectionSnapshot().onlineIds === selection.onlineIds) clearOnlineSelection();
     } catch (err) {
       showToast(err instanceof Error ? err.message : '批量下载失败', 'error');
     } finally {
@@ -188,7 +201,10 @@ export const OnlineBatchBar: React.FC<OnlineBatchBarProps> = ({
           <span>{submitting ? '正在入列…' : '批量下载'}</span>
         </button>
 
-        <button type="button" className="folio-btn ghost sm" onClick={clearOnlineSelection}>
+        <button type="button" className="folio-btn ghost sm" onClick={() => {
+          collectAbortRef.current?.abort();
+          clearOnlineSelection();
+        }}>
           <X size={13} /> 取消
         </button>
       </div>

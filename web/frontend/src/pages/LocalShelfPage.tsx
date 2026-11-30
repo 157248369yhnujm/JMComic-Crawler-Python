@@ -394,14 +394,14 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
 
           <button
             type="button"
-            className={`folio-btn subtle sm ${selection.batchMode ? 'active' : ''}`}
+            className={`folio-btn subtle sm ${selection.localBatchMode ? 'active' : ''}`}
             onClick={() => {
-              if (selection.batchMode) clearLocalSelection();
-              else setBatchMode(true);
+              if (selection.localBatchMode) clearLocalSelection();
+              else setBatchMode('local', true);
             }}
           >
             <CheckSquare size={14} />
-            <span>{selection.batchMode ? '退出多选' : '多选整理'}</span>
+            <span>{selection.localBatchMode ? '退出多选' : '多选整理'}</span>
           </button>
 
           <div className="more-dropdown-wrap">
@@ -755,7 +755,7 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
                 className={`catalog-item-row ${isSelected ? 'is-selected' : ''}`}
                 onClick={(e) => {
                   if ((e.target as HTMLElement).closest('button, a')) return;
-                  if (selection.batchMode) {
+                  if (selection.localBatchMode) {
                     toggleLocalSelect(key, {
                       shiftKey: e.shiftKey,
                       orderedKeys: orderedFilteredKeys,
@@ -825,7 +825,7 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
                 bookmarkPage={bm?.curPg}
                 bookmarkTotal={bm?.totalPg || book.image_count}
                 tags={book.tags}
-                batchMode={selection.batchMode}
+                batchMode={selection.localBatchMode}
                 selected={selection.localKeys.has(key)}
                 onToggleSelect={(shiftKey) =>
                   toggleLocalSelect(key, {
@@ -870,7 +870,7 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
       )}
 
       {/* Scoped Local Batch Action Bar */}
-      {(selection.localKeys.size > 0 || selection.batchMode) && (
+      {(selection.localKeys.size > 0 || selection.localBatchMode) && (
         <div id="batch-bar" className="folio-batch-bar" role="region" aria-label="本地书架批量操作栏">
           <span className="batch-count-pill">
             已选 <strong>{selection.localKeys.size}</strong> 部藏书

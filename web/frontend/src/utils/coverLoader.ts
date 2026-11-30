@@ -2,119 +2,91 @@ import { api } from '../api/client';
 
 type CoverListener = (url: string) => void;
 
-const onlineCoverCache = new Map<string, string>();
-const localCoverCache = new Map<string, string>();
+type CoverKind = 'online' | 'local';
+type CoverRequest = { listeners: Set<CoverListener>; revision: number; inFlight: boolean };
 
-const pendingOnline = new Map<string, Set<CoverListener>>();
-const pendingLocal = new Map<string, Set<CoverListener>>();
+function makeBatch(kind: CoverKind, size: number, wait: number) {
+  const cache = new Map<string, string>();
+  const requests = new Map<string, CoverRequest>();
+  let timer: ReturnType<typeof setTimeout> | null = null;
 
-let onlineFlushTimer: ReturnType<typeof setTimeout> | null = null;
-let localFlushTimer: ReturnType<typeof setTimeout> | null = null;
-
-function flushOnlineBatch() {
-  onlineFlushTimer = null;
-  if (pendingOnline.size === 0) return;
-
-  const entries = Array.from(pendingOnline.entries()).slice(0, 24);
-  for (const [id] of entries) {
-    pendingOnline.delete(id);
-  }
-  if (pendingOnline.size > 0) {
-    onlineFlushTimer = setTimeout(flushOnlineBatch, 28);
+  function schedule() {
+    if (!timer && [...requests.values()].some((request) => !request.inFlight)) {
+      timer = setTimeout(flush, wait);
+    }
   }
 
-  const ids = entries.map(([id]) => id);
-  api
-    .batchCovers(ids)
-    .then((res) => {
-      const covers = res?.covers || {};
-      for (const [id, listeners] of entries) {
-        const url = covers[id] || `/api/cover-img/${encodeURIComponent(id)}`;
-        onlineCoverCache.set(id, url);
-        for (const fn of listeners) fn(url);
-      }
-    })
-    .catch(() => {
-      for (const [id, listeners] of entries) {
-        const fallback = `/api/cover-img/${encodeURIComponent(id)}`;
-        onlineCoverCache.set(id, fallback);
-        for (const fn of listeners) fn(fallback);
-      }
-    });
+  async function flush() {
+    timer = null;
+    const entries = [...requests].filter(([, request]) => !request.inFlight).slice(0, size)
+      .map(([id, request]) => {
+        request.inFlight = true;
+        return { id, request, revision: request.revision };
+      });
+    if (!entries.length) return;
+    schedule();
+
+    const ids = entries.map(({ id }) => id);
+    let covers: Record<string, string | null> = {};
+    try {
+      const result = kind === 'local' ? await api.batchLocalCovers(ids) : await api.batchCovers(ids);
+      covers = result?.covers || {};
+    } catch {
+      // Individual image requests remain available during a batch failure.
+    }
+    for (const { id, request, revision } of entries) {
+      if (requests.get(id) !== request || request.revision !== revision) continue;
+      requests.delete(id);
+      const endpoint = kind === 'local' ? '/api/local/cover/' : '/api/cover-img/';
+      const cover = covers[id];
+      const url = cover || endpoint + encodeURIComponent(id);
+      if (cover) cache.set(id, url);
+      for (const notify of request.listeners) notify(url);
+    }
+  }
+
+  return { cache, requests, schedule };
 }
 
-function flushLocalBatch() {
-  localFlushTimer = null;
-  if (pendingLocal.size === 0) return;
+const batches = {
+  online: makeBatch('online', 24, 22),
+  local: makeBatch('local', 40, 18),
+};
 
-  const entries = Array.from(pendingLocal.entries()).slice(0, 40);
-  for (const [id] of entries) {
-    pendingLocal.delete(id);
-  }
-  if (pendingLocal.size > 0) {
-    localFlushTimer = setTimeout(flushLocalBatch, 24);
-  }
-
-  const ids = entries.map(([id]) => id);
-  api
-    .batchLocalCovers(ids)
-    .then((res) => {
-      const covers = res?.covers || {};
-      for (const [id, listeners] of entries) {
-        const url = covers[id] || `/api/local/cover/${encodeURIComponent(id)}`;
-        localCoverCache.set(id, url);
-        for (const fn of listeners) fn(url);
-      }
-    })
-    .catch(() => {
-      for (const [id, listeners] of entries) {
-        const fallback = `/api/local/cover/${encodeURIComponent(id)}`;
-        localCoverCache.set(id, fallback);
-        for (const fn of listeners) fn(fallback);
-      }
-    });
-}
-
-export function getCachedCoverUrl(id: string, kind: 'online' | 'local'): string | null {
+export function getCachedCoverUrl(id: string, kind: CoverKind): string | null {
   if (!id) return null;
-  if (kind === 'local') {
-    return localCoverCache.get(id) || null;
-  }
-  return localCoverCache.get(id) || onlineCoverCache.get(id) || null;
+  return batches.local.cache.get(id) || batches[kind].cache.get(id) || null;
 }
 
-export function requestCoverUrl(
-  id: string,
-  kind: 'online' | 'local',
-  listener: CoverListener
-): () => void {
+export function requestCoverUrl(id: string, kind: CoverKind, listener: CoverListener): () => void {
   const cached = getCachedCoverUrl(id, kind);
   if (cached) {
     listener(cached);
     return () => {};
   }
-
-  const bucket = kind === 'local' ? pendingLocal : pendingOnline;
-  let set = bucket.get(id);
-  if (!set) {
-    set = new Set();
-    bucket.set(id, set);
-  }
-  set.add(listener);
-
-  if (kind === 'local') {
-    if (!localFlushTimer) localFlushTimer = setTimeout(flushLocalBatch, 18);
-  } else {
-    if (!onlineFlushTimer) onlineFlushTimer = setTimeout(flushOnlineBatch, 22);
-  }
-
+  const batch = batches[kind];
+  const request = batch.requests.get(id) ?? { listeners: new Set<CoverListener>(), revision: 0, inFlight: false };
+  batch.requests.set(id, request);
+  request.listeners.add(listener);
+  batch.schedule();
   return () => {
-    const s = bucket.get(id);
-    if (s) {
-      s.delete(listener);
-      if (s.size === 0) bucket.delete(id);
+    request.listeners.delete(listener);
+    if (!request.inFlight && !request.listeners.size && batch.requests.get(id) === request) {
+      batch.requests.delete(id);
     }
   };
+}
+
+export function invalidateLocalCoverCache(id: string) {
+  for (const batch of Object.values(batches)) {
+    batch.cache.delete(id);
+    const request = batch.requests.get(id);
+    if (request) {
+      request.revision += 1;
+      request.inFlight = false;
+      batch.schedule();
+    }
+  }
 }
 
 let sharedObserver: IntersectionObserver | null = null;

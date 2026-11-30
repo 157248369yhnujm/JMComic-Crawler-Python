@@ -31,10 +31,10 @@ export function parseQueueInput(rawText: string): ParsedQueueBatch {
     let kind: 'album' | 'photo' | null = null;
     let id = '';
 
-    const photoUrlMatch = token.match(/\/photo\/([1-9]\d*)/i);
-    const albumUrlMatch = token.match(/\/album\/([1-9]\d*)/i);
-    const photoPrefixMatch = token.match(/^[pP]([1-9]\d*)$/);
-    const jmPrefixMatch = token.match(/^(?:jm|JM)?0*([1-9]\d*)$/);
+    const photoUrlMatch = token.match(/\/photo\/0*([1-9]\d*)(?:[/?#]|$)/i);
+    const albumUrlMatch = token.match(/\/album\/0*([1-9]\d*)(?:[/?#]|$)/i);
+    const photoPrefixMatch = token.match(/^p0*([1-9]\d*)$/i);
+    const jmPrefixMatch = token.match(/^(?:jm)?0*([1-9]\d*)$/i);
 
     if (photoUrlMatch) {
       kind = 'photo';

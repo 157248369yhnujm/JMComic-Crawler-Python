@@ -101,10 +101,14 @@ export const TransferDrawer: React.FC = () => {
       if (task.type === 'photo') {
         await api.startPhotoDownload(task.jm_id, task.extras || {});
       } else {
-        await api.startAlbumDownload(task.jm_id, task.extras || {});
+        const result = await api.startAlbumDownload(task.jm_id, task.extras || {});
+        if (result.skipped) {
+          showToast(`JM${task.jm_id} 已在本地书架`, 'info');
+          return;
+        }
       }
       await refreshDownloads();
-      showToast(`已重新入列 JM${task.jm_id}`, 'success');
+      showToast(`已重新入列 ${task.type === 'photo' ? 'p' : 'JM'}${task.jm_id}`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '重试失败', 'error');
     }

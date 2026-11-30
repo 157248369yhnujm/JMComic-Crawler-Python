@@ -35,18 +35,27 @@ export const TagStudioModal: React.FC<TagStudioModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setEditingTag(null);
+      return;
+    }
+    const controller = new AbortController();
     setLoading(true);
     api
-      .getTagCatalog()
+      .getTagCatalog({ signal: controller.signal })
       .then((res) => {
+        if (controller.signal.aborted) return;
         setCategories({ ...DEFAULT_TAG_CATEGORIES, ...(res.categories || {}) });
         setTags(res.tags || []);
       })
       .catch((err) => {
+        if (controller.signal.aborted) return;
         showToast(err instanceof Error ? err.message : '读取标签目录失败', 'error');
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
   }, [open]);
 
   useEffect(() => {
@@ -112,6 +121,11 @@ export const TagStudioModal: React.FC<TagStudioModalProps> = ({
       .filter((t) => !mq || normalizeTagToken(t.name).includes(mq))
       .slice(0, 120);
   }, [tags, editingTag, mergeFilter]);
+
+  const validMergeTarget = mergeCandidates.some((candidate) => candidate.name === mergeTarget);
+  useEffect(() => {
+    if (!validMergeTarget) setMergeTarget('');
+  }, [validMergeTarget, mergeTarget]);
 
   if (!open) return null;
 
@@ -392,7 +406,7 @@ export const TagStudioModal: React.FC<TagStudioModalProps> = ({
                   <button
                     type="button"
                     className="folio-btn primary sm"
-                    disabled={submitting || !mergeTarget}
+                    disabled={submitting || !validMergeTarget}
                     onClick={() =>
                       void applyRule(
                         {

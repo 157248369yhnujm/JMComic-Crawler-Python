@@ -60,8 +60,9 @@ export function formatTodayColophon(now = new Date()): string {
 export function formatElapsed(seconds: number | null | undefined): string {
   if (!seconds || seconds <= 0) return '0.0s';
   if (seconds < 60) return `${seconds.toFixed(1)}s`;
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.round(seconds % 60);
+  const rounded = Math.round(seconds);
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
   return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
@@ -104,7 +105,7 @@ export function localReaderHref(
 ): string {
   const prefixes =
     book.chapter_prefixes && book.chapter_prefixes.length > 0 ? book.chapter_prefixes : ['001'];
-  const chapter = chapterOverride || prefixes[0] || '001';
+  const chapter = chapterOverride && prefixes.includes(chapterOverride) ? chapterOverride : prefixes[0];
   const useZip = Boolean(
     book.album_id &&
       book.has_zip &&

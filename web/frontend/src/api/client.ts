@@ -38,105 +38,61 @@ export interface RequestOptions extends Omit<RequestInit, 'headers'> {
   headers?: Record<string, string>;
 }
 
-export async function request<T>(url: string, options: RequestOptions = {}): Promise<T> {
-  const { timeout = DEFAULT_TIMEOUT, signal, headers, ...fetchOptions } = options;
-
+async function fetchJson(url: string, options: RequestOptions): Promise<{ response: Response; json: unknown }> {
+  const { timeout = DEFAULT_TIMEOUT, signal, ...fetchOptions } = options;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
-  let cancelled = false;
-  const onCallerAbort = () => {
-    cancelled = true;
-    controller.abort();
-  };
+  const onCallerAbort = () => controller.abort();
 
-  if (signal?.aborted) {
-    onCallerAbort();
-  } else {
-    signal?.addEventListener('abort', onCallerAbort, { once: true });
-  }
+  if (signal?.aborted) onCallerAbort();
+  else signal?.addEventListener('abort', onCallerAbort, { once: true });
 
   try {
-    const resp = await fetch(url, {
-      ...fetchOptions,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(headers || {}),
-      },
-      signal: controller.signal,
-    });
-
-    let json: { success?: boolean; data?: T; error?: string; code?: string } | null = null;
+    const response = await fetch(url, { ...fetchOptions, signal: controller.signal });
     try {
-      json = await resp.json();
-    } catch {
-      throw new ApiError(`服务器返回非 JSON（HTTP ${resp.status}）`, 'BAD_JSON', resp.status);
+      const json: unknown = await response.json();
+      return { response, json };
+    } catch (error) {
+      if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+      throw new ApiError(`服务器返回非 JSON（HTTP ${response.status}）`, 'BAD_JSON', response.status);
     }
-
-    if (!resp.ok || !json || !json.success) {
-      const msg = (json && json.error) || `请求失败 (HTTP ${resp.status})`;
-      throw new ApiError(msg, json?.code ?? null, resp.status);
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+      if (signal?.aborted) throw new ApiError('请求已取消', 'ABORTED');
+      throw new ApiError('请求超时', 'TIMEOUT');
     }
-
-    return json.data as T;
-  } catch (err: unknown) {
-    if (err instanceof ApiError) throw err;
-    if (err instanceof Error && err.name === 'AbortError') {
-      if (cancelled) throw new ApiError('请求已取消', 'ABORTED', 0);
-      throw new ApiError('请求超时', 'TIMEOUT', 0);
+    const message = error instanceof Error ? error.message : String(error || '');
+    if (error instanceof TypeError || /Failed to fetch|NetworkError/i.test(message)) {
+      throw new ApiError('无法连接到服务器，请确认服务已启动', 'NETWORK');
     }
-    const message = err instanceof Error ? err.message : String(err || '');
-    if (/Failed to fetch|NetworkError/i.test(message)) {
-      throw new ApiError('无法连接到服务器，请确认服务已启动', 'NETWORK', 0);
-    }
-    throw new ApiError(message || '未知错误', 'UNKNOWN', 0);
+    throw new ApiError(message || '未知错误', 'UNKNOWN');
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onCallerAbort);
   }
 }
 
-/** Raw JSON request for non-envelope endpoints such as /api/okuma/<aid>/<pid>/config.json */
-export async function requestRawJson<T>(url: string, options: RequestOptions = {}): Promise<T> {
-  const { timeout = DEFAULT_TIMEOUT, signal, headers, ...fetchOptions } = options;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-  let cancelled = false;
-  const onCallerAbort = () => {
-    cancelled = true;
-    controller.abort();
-  };
-  if (signal?.aborted) onCallerAbort();
-  else signal?.addEventListener('abort', onCallerAbort, { once: true });
-
-  try {
-    const resp = await fetch(url, {
-      ...fetchOptions,
-      headers: headers ? { ...headers } : undefined,
-      signal: controller.signal,
-    });
-    let json: unknown = null;
-    try {
-      json = await resp.json();
-    } catch {
-      throw new ApiError(`服务器返回非 JSON（HTTP ${resp.status}）`, 'BAD_JSON', resp.status);
-    }
-    if (!resp.ok) {
-      const errObj = json as { error?: string; code?: string } | null;
-      throw new ApiError(errObj?.error || `请求失败 (HTTP ${resp.status})`, errObj?.code ?? null, resp.status);
-    }
-    return json as T;
-  } catch (err: unknown) {
-    if (err instanceof ApiError) throw err;
-    if (err instanceof Error && err.name === 'AbortError') {
-      if (cancelled) throw new ApiError('请求已取消', 'ABORTED', 0);
-      throw new ApiError('请求超时', 'TIMEOUT', 0);
-    }
-    const message = err instanceof Error ? err.message : String(err || '');
-    throw new ApiError(message || '未知错误', 'UNKNOWN', 0);
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onCallerAbort);
+export async function request<T>(url: string, options: RequestOptions = {}): Promise<T> {
+  const { response, json } = await fetchJson(url, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...options.headers },
+  });
+  const body = json as { success?: boolean; data?: T; error?: string; code?: string } | null;
+  if (!response.ok || !body?.success) {
+    throw new ApiError(body?.error || `请求失败 (HTTP ${response.status})`, body?.code, response.status);
   }
+  return body.data as T;
+}
+
+/** Raw JSON request for endpoints without a response envelope. */
+export async function requestRawJson<T>(url: string, options: RequestOptions = {}): Promise<T> {
+  const { response, json } = await fetchJson(url, options);
+  if (!response.ok) {
+    const body = json as { error?: string; code?: string } | null;
+    throw new ApiError(body?.error || `请求失败 (HTTP ${response.status})`, body?.code, response.status);
+  }
+  return json as T;
 }
 
 export const api = {
@@ -392,10 +348,10 @@ export const api = {
     return request<AlbumTagInfo>(`/api/local/albums/${encodeURIComponent(albumId)}/tags`, options);
   },
 
-  setAlbumTags(albumId: string, tags: string[]) {
+  setAlbumTags(albumId: string, tags: string[], exclude: string[] = []) {
     return request<undefined>(`/api/local/albums/${encodeURIComponent(albumId)}/tags`, {
       method: 'POST',
-      body: JSON.stringify({ tags }),
+      body: JSON.stringify(exclude.length ? { tags, exclude } : { tags }),
     });
   },
 

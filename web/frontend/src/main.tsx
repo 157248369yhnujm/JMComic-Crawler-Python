@@ -112,7 +112,10 @@ const App: React.FC = () => {
 
   return (
     <>
-      <a className="skip-link" href="#main-content">
+      <a className="skip-link" href="#main-content" onClick={(event) => {
+        event.preventDefault();
+        document.getElementById('main-content')?.focus();
+      }}>
         跳转到主要内容
       </a>
 

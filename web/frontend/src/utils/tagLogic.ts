@@ -143,7 +143,8 @@ export function groupTagsForShelf(
     if (qNorm) {
       const matchesName = normalizeTagToken(tag.name).includes(qNorm);
       const matchesAlias = (tag.aliases || []).some((a) => normalizeTagToken(a).includes(qNorm));
-      const isSelected = selectedNorm.has(normalizeTagToken(tag.name));
+      const isSelected = selectedNorm.has(normalizeTagToken(tag.name)) ||
+        (tag.aliases || []).some((alias) => selectedNorm.has(normalizeTagToken(alias)));
       if (!matchesName && !matchesAlias && !isSelected) continue;
     }
 
@@ -180,7 +181,8 @@ export function groupTagsForShelf(
     const overflow: TagDetail[] = [];
 
     for (const item of list) {
-      const isSelected = selectedNorm.has(normalizeTagToken(item.name));
+      const isSelected = selectedNorm.has(normalizeTagToken(item.name)) ||
+        (item.aliases || []).some((alias) => selectedNorm.has(normalizeTagToken(alias)));
       if (isSelected || (item.count >= 2 && primary.length < 8)) {
         primary.push(item);
       } else {

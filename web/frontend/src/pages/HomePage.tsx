@@ -626,7 +626,7 @@ export const HomePage: React.FC = () => {
                     isOwnedLocally={owned}
                     bookmarkPage={bm?.curPg}
                     bookmarkTotal={bm?.totalPg || item.page_count}
-                    batchMode={selection.batchMode}
+                    batchMode={selection.onlineBatchMode}
                     selected={selection.onlineIds.has(aid)}
                     onToggleSelect={(shiftKey) =>
                       toggleOnlineSelect(

@@ -23,12 +23,14 @@ export const BookTagModal: React.FC<BookTagModalProps> = ({
 }) => {
   const isSingle = albumIds.length === 1;
   const singleId = isSingle ? albumIds[0] : '';
+  const albumScope = albumIds.join(',');
 
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [allCatalogTags, setAllCatalogTags] = useState<TagDetail[]>([]);
-  const [manualTags, setManualTags] = useState<Set<string>>(() => new Set());
+  const [manualTags, setManualTags] = useState<Map<string, string[]>>(() => new Map());
+  const [loadedScope, setLoadedScope] = useState<string | null>(null);
   const [siteVisibleTags, setSiteVisibleTags] = useState<Set<string>>(() => new Set());
   const [excludedSiteTags, setExcludedSiteTags] = useState<Set<string>>(() => new Set());
   const [rawRecords, setRawRecords] = useState<RawTagRecord[]>([]);
@@ -40,8 +42,15 @@ export const BookTagModal: React.FC<BookTagModalProps> = ({
   const [candidateQuery, setCandidateQuery] = useState('');
 
   useEffect(() => {
-    if (!open || albumIds.length === 0) return;
+    setLoadedScope(null);
+    if (!open || !albumScope) return;
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
     setLoading(true);
+    setAllCatalogTags([]);
+    setManualTags(new Map());
+    setSiteVisibleTags(new Set());
+    setRawRecords([]);
     setNewTagInput('');
     setCandidateQuery('');
     setExcludedSiteTags(new Set());
@@ -49,48 +58,72 @@ export const BookTagModal: React.FC<BookTagModalProps> = ({
 
     if (isSingle) {
       api
-        .getAlbumTags(singleId)
+        .getAlbumTags(singleId, options)
         .then((info) => {
-          setAllCatalogTags(info.all_tags || []);
-          const manual = new Set(info.manual_tags || []);
+          if (controller.signal.aborted) return;
+          const candidates = [...(info.all_tags || [])];
+          const canonical = new Map<string, string>();
+          for (const tag of candidates) {
+            for (const alias of [tag.name, ...(tag.aliases || [])]) canonical.set(alias, tag.name);
+          }
+          const manual = new Map<string, string[]>();
+          for (const raw of info.manual_tags || []) {
+            const name = canonical.get(raw) ?? raw;
+            manual.set(name, [...(manual.get(name) || []), raw]);
+            if (!canonical.has(raw)) {
+              candidates.unshift({ name, category: 'other', hidden: false, aliases: [raw], count: 0 });
+              canonical.set(raw, name);
+            }
+          }
+          setAllCatalogTags(candidates);
           setManualTags(manual);
-          const visible = new Set(
-            (info.tags || []).filter((t) => !manual.has(t))
-          );
-          setSiteVisibleTags(visible);
+          const manualNames = new Set(info.manual_tags_canonical ?? manual.keys());
+          setSiteVisibleTags(new Set((info.tags || []).filter((tag) => !manualNames.has(tag))));
           setRawRecords(info.raw_tags || []);
+          setLoadedScope(albumScope);
         })
         .catch((err) => {
+          if (controller.signal.aborted) return;
           showToast(err instanceof Error ? err.message : '读取作品标签失败', 'error');
         })
-        .finally(() => setLoading(false));
+        .finally(() => {
+          if (!controller.signal.aborted) setLoading(false);
+        });
     } else {
       api
-        .getTagCatalog()
+        .getTagCatalog(options)
         .then((cat) => {
+          if (controller.signal.aborted) return;
           setAllCatalogTags((cat.tags || []).filter((t) => !t.hidden));
+          setLoadedScope(albumScope);
         })
         .catch((err) => {
+          if (controller.signal.aborted) return;
           showToast(err instanceof Error ? err.message : '读取标签库失败', 'error');
         })
-        .finally(() => setLoading(false));
+        .finally(() => {
+          if (!controller.signal.aborted) setLoading(false);
+        });
     }
-  }, [open, isSingle, singleId, albumIds.length]);
+    return () => controller.abort();
+  }, [open, isSingle, singleId, albumScope]);
 
   const handleAddNew = () => {
     const clean = newTagInput.trim();
-    if (!clean) return;
+    if (!clean || loadedScope !== albumScope) return;
     if (clean.length > 40) {
       showToast('单个标签请控制在 40 字以内', 'warning');
       return;
     }
 
     if (isSingle) {
-      setManualTags((prev) => new Set(prev).add(clean));
+      const candidate = allCatalogTags.find((tag) => tag.name === clean || tag.aliases?.includes(clean));
+      const name = candidate?.name ?? clean;
+      setManualTags((prev) => prev.has(name) ? prev : new Map(prev).set(name, [clean]));
     } else {
       setBatchSelected((prev) => new Set(prev).add(clean));
     }
-    if (!allCatalogTags.some((t) => t.name === clean)) {
+    if (!allCatalogTags.some((t) => t.name === clean || t.aliases?.includes(clean))) {
       setAllCatalogTags((prev) => [
         { name: clean, category: 'other', hidden: false, aliases: [clean], count: 0 },
         ...prev,
@@ -105,21 +138,20 @@ export const BookTagModal: React.FC<BookTagModalProps> = ({
       .filter((t) => {
         if (!q) return true;
         return (
+          manualTags.has(t.name) ||
           normalizeTagToken(t.name).includes(q) ||
           (t.aliases || []).some((a) => normalizeTagToken(a).includes(q))
         );
       })
-      .slice(0, 160);
-  }, [allCatalogTags, candidateQuery]);
+      .sort((a, b) => Number(manualTags.has(b.name)) - Number(manualTags.has(a.name)))
+      .slice(0, Math.max(160, manualTags.size));
+  }, [allCatalogTags, candidateQuery, manualTags]);
 
   const handleSaveSingle = async () => {
-    if (!singleId || saving) return;
+    if (!singleId || saving || loadedScope !== albumScope) return;
     setSaving(true);
     try {
-      await api.setAlbumTags(singleId, Array.from(manualTags));
-      if (excludedSiteTags.size > 0) {
-        await api.batchSetTags([singleId], [], Array.from(excludedSiteTags));
-      }
+      await api.setAlbumTags(singleId, Array.from(manualTags.values()).flat(), [...excludedSiteTags]);
       await loadLocalLibrary({ force: false });
       showToast('作品标签已保存', 'success');
       onSaved?.();
@@ -133,7 +165,7 @@ export const BookTagModal: React.FC<BookTagModalProps> = ({
 
   const handleBatchApply = async (mode: 'add' | 'remove') => {
     const chosen = Array.from(batchSelected);
-    if (chosen.length === 0 || saving) {
+    if (chosen.length === 0 || saving || loadedScope !== albumScope) {
       showToast('请先勾选或添加至少一个标签', 'warning');
       return;
     }
@@ -256,9 +288,9 @@ export const BookTagModal: React.FC<BookTagModalProps> = ({
                   onClick={() => {
                     if (isSingle) {
                       setManualTags((prev) => {
-                        const next = new Set(prev);
+                        const next = new Map(prev);
                         if (next.has(cand.name)) next.delete(cand.name);
-                        else next.add(cand.name);
+                        else next.set(cand.name, [cand.name]);
                         return next;
                       });
                     } else {
@@ -299,7 +331,7 @@ export const BookTagModal: React.FC<BookTagModalProps> = ({
                 type="button"
                 id="tag-modal-remove-btn"
                 className="folio-btn danger sm"
-                disabled={saving || batchSelected.size === 0}
+                disabled={saving || loadedScope !== albumScope || batchSelected.size === 0}
                 onClick={() => void handleBatchApply('remove')}
                 style={{ marginRight: 'auto' }}
               >
@@ -311,7 +343,7 @@ export const BookTagModal: React.FC<BookTagModalProps> = ({
               <button
                 type="button"
                 className="folio-btn primary sm"
-                disabled={saving || batchSelected.size === 0}
+                disabled={saving || loadedScope !== albumScope || batchSelected.size === 0}
                 onClick={() => void handleBatchApply('add')}
               >
                 批量添加标签 ({batchSelected.size})
@@ -328,7 +360,7 @@ export const BookTagModal: React.FC<BookTagModalProps> = ({
               <button
                 type="button"
                 className="folio-btn primary sm"
-                disabled={saving}
+                disabled={saving || loadedScope !== albumScope}
                 onClick={() => void handleSaveSingle()}
               >
                 {saving ? '保存中…' : '保存更改'}
