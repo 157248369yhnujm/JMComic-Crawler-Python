@@ -170,8 +170,29 @@ def _favorite_result(album_id, wanted=None):
         with lock:
             if jm_client_manager.get_auth_username() != username:
                 return jsonify({"success": False, "error": "登录状态已变化，请重试"})
+            body = request.get_json(silent=True)
+            folder = body.get('folder_id', '0') if isinstance(body, dict) else '0'
+
+            def apply_desired_state(active_client):
+                current = _read_with_auth_retry(lambda: active_client.is_album_favorited(aid))
+                if wanted is None or current == wanted:
+                    return current
+                try:
+                    if hasattr(active_client, 'set_album_favorited'):
+                        active_client.set_album_favorited(aid, wanted)
+                    else:
+                        write = active_client.add_favorite_album if wanted else active_client.delete_favorite_album
+                        write(aid, folder_id=folder)
+                except Exception as error:
+                    if _auth_rejected(error):
+                        raise
+                    _log.warning('收藏更新 JM%s 返回不明确: %s', aid, type(error).__name__)
+                    if _read_with_auth_retry(lambda: active_client.is_album_favorited(aid)) != wanted:
+                        raise error
+                return wanted
+
             try:
-                current = _read_with_auth_retry(lambda: client.is_album_favorited(aid))
+                current = apply_desired_state(client)
             except Exception as error:
                 if not _auth_rejected(error):
                     raise
@@ -179,22 +200,7 @@ def _favorite_result(album_id, wanted=None):
                 if refreshed is None:
                     return jsonify({"success": False, "code": "AUTH_REJECTED",
                                     "error": "上游暂时未接受当前会话，请重试。持续失败时可退出后重新登录。"})
-                client = refreshed
-                current = _read_with_auth_retry(lambda: client.is_album_favorited(aid))
-            if wanted is not None and current != wanted:
-                body = request.get_json(silent=True)
-                folder = body.get('folder_id', '0') if isinstance(body, dict) else '0'
-                try:
-                    if hasattr(client, 'set_album_favorited'):
-                        client.set_album_favorited(aid, wanted)
-                    else:
-                        write = client.add_favorite_album if wanted else client.delete_favorite_album
-                        write(aid, folder_id=folder)
-                except Exception as error:
-                    _log.warning('收藏更新 JM%s 返回不明确: %s', aid, type(error).__name__)
-                    if _read_with_auth_retry(lambda: client.is_album_favorited(aid)) != wanted:
-                        raise error
-                current = wanted
+                current = apply_desired_state(refreshed)
     except Exception as error:
         _log.warning('收藏操作 JM%s 失败: %s', aid, type(error).__name__)
         return jsonify({"success": False, "error": "无法确认收藏状态，请刷新后重试"})

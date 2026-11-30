@@ -80,6 +80,23 @@ ALLOWED_IMAGE_SUFFIXES = {'', '.jpg', '.jpeg', '.png', '.webp', '.gif'}
 PROXY_SCHEMES = ('http://', 'https://', 'socks4://', 'socks5://', 'socks5h://')
 
 
+def parse_proxy_url(value: str) -> str:
+    from urllib.parse import urlsplit
+
+    proxy = value.strip()
+    if not proxy.lower().startswith(PROXY_SCHEMES) or any(char.isspace() for char in proxy):
+        raise ValueError('请输入包含主机名的 HTTP、HTTPS 或 SOCKS 代理地址')
+    try:
+        address = urlsplit(proxy)
+        port = address.port
+    except ValueError as error:
+        raise ValueError('代理地址的主机名或端口无效') from error
+    if (not address.hostname or port == 0 or address.path not in ('', '/')
+            or address.query or address.fragment):
+        raise ValueError('代理地址的主机名或端口无效')
+    return proxy
+
+
 def validate_settings_updates(updates: dict) -> dict:
     """校验并规范化设置更新字典，拒绝非法键、错误类型或越界值。"""
     from config import DEFAULT_SETTINGS
@@ -140,9 +157,7 @@ def validate_settings_updates(updates: dict) -> dict:
             if key == 'proxy':
                 p = val.strip()
                 if p and p not in ('null', 'None'):
-                    if not p.lower().startswith(PROXY_SCHEMES):
-                        raise ValueError('proxy 必须以 http://、https:// 或 socks5:// 开头')
-                    clean[key] = p
+                    clean[key] = parse_proxy_url(p)
                 else:
                     clean[key] = ''
             else:

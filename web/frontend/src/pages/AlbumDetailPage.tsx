@@ -139,7 +139,9 @@ export const AlbumDetailPage: React.FC = () => {
     const isChapLocal = localChapterSet.has(sortPad);
 
     if (isChapLocal) {
-      const useZip = zipChapters.includes(sortPad);
+      const useZip = localCheck?.zip_preferred_chapters?.includes(sortPad) ??
+        (zipChapters.includes(sortPad) &&
+          (!directoryChapters.includes(sortPad) || (localCheck?.prefer_zip ?? localShelfBook?.prefer_zip ?? true)));
       const allLocalChaps = (useZip ? zipChapters : directoryChapters).slice().sort((a, b) => Number(a) - Number(b));
       const qs = new URLSearchParams();
       if (useZip) {
@@ -149,6 +151,10 @@ export const AlbumDetailPage: React.FC = () => {
         qs.set('aid', albumId);
       }
       qs.set('chapter', sortPad);
+      if (zipChapters.length && directoryChapters.length) {
+        qs.set('hybrid', '1');
+        qs.set('aid', albumId);
+      }
       if (allLocalChaps.length > 1) qs.set('chapters', allLocalChaps.join(','));
       return { href: `#reader?${qs.toString()}`, isLocal: true };
     }

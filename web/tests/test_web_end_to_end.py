@@ -205,6 +205,57 @@ class WebEndToEndTest(unittest.TestCase):
         page.wait_for_timeout(250)
         expect(page.locator('#pg-label')).to_have_text('1 / 2')
 
+    def test_tag_selection_is_accessible_and_preserves_manual_spelling(self):
+        self.fixture.library.replace_manual_tags('202', ['MyUpperTag'])
+        page, url = self.browser_page()
+        page.goto(url + '/#local/202')
+        page.get_by_role('button', name='编辑标签').click()
+        selected = page.locator('#tag-edit-grid').get_by_role('button', name=re.compile('myuppertag'))
+        expect(selected).to_have_attribute('aria-pressed', 'true')
+        page.get_by_role('button', name='保存更改').click()
+        expect(page.locator('#tag-edit-modal')).to_have_count(0)
+        self.assertEqual(self.fixture.library.get_album_tags('202', 'manual'), ['MyUpperTag'])
+        self.assertFalse(self.errors, self.errors)
+
+    def test_hybrid_reader_loads_requested_archive_and_directory_chapters(self):
+        folder = self.fixture.downloads / 'Directory Fixture'
+        archive_path = self.fixture.downloads / 'zip' / '[JM201] Directory Fixture.zip'
+        with zipfile.ZipFile(archive_path, 'w') as archive:
+            archive.writestr('001_00001.png', self.fixture.image)
+            archive.writestr('002_00001.png', self.fixture.image)
+        self.fixture.library.upsert_album('201', 'Directory Fixture', str(folder),
+                                         zip_path=str(archive_path), image_count=2)
+        self.fixture.library.add_chapters_batch('201', [
+            {'photo_id': '2011', 'sort': '001', 'local_image_count': 1},
+            {'photo_id': '2012', 'sort': '002', 'local_image_count': 1},
+        ])
+        self.fixture.library.set_download_coverage('201', True, prefers_archive=False)
+        page, url = self.browser_page()
+        page.goto(url + '/#local/201')
+        page.locator('.chapter-entry-card').first.click()
+        is_reader_page_loaded(page)
+        expect(page.locator('#vp img.reader-single-img')).to_have_attribute('src', re.compile(r'/api/local/dir-image\?'))
+        expect(page.locator('#btn-next')).to_be_enabled()
+        page.locator('#btn-next').click()
+        is_reader_page_loaded(page)
+        expect(page).to_have_url(re.compile(r'chapter=002'))
+        expect(page.locator('#vp img.reader-single-img')).to_have_attribute('src', re.compile(r'/api/local/zip-image\?'))
+        self.assertFalse(self.errors, self.errors)
+
+    def test_range_focus_does_not_block_reader_mode_shortcut(self):
+        folder = self.fixture.downloads / 'Directory Fixture'
+        (folder / '001_00002.png').write_bytes(self.fixture.image)
+        page, url = self.browser_page()
+        page.goto(url + '/#reader?dir=Directory+Fixture&aid=201&chapter=001')
+        is_reader_page_loaded(page)
+        slider = page.locator('#reader-progress')
+        slider.focus()
+        expect(slider).to_be_focused()
+        page.keyboard.press('m')
+        expect(page.locator('.folio-reader')).to_have_class(re.compile(r'\bmode-spread\b'))
+        expect(slider).not_to_be_focused()
+        self.assertFalse(self.errors, self.errors)
+
     def test_theme_follows_browser_in_library_and_reader(self):
         page, url = self.browser_page()
         root = page.locator('html')

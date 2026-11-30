@@ -101,7 +101,7 @@ def clear_credentials():
 def test_proxy():
     """测试代理连通性"""
     try:
-        from option_builder import PROXY_SCHEMES
+        from option_builder import parse_proxy_url
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return err('请求体必须是 JSON 对象', 400, 'INVALID_QUERY')
@@ -110,9 +110,10 @@ def test_proxy():
         if raw_proxy is None or not isinstance(raw_proxy, str) or not raw_proxy.strip():
             return err('请先填写有效的代理地址（例如 http://127.0.0.1:7890）', 400, 'INVALID_PROXY')
 
-        proxy = raw_proxy.strip()
-        if not proxy.lower().startswith(PROXY_SCHEMES):
-            return err('代理地址必须以 http://、https:// 或 socks5:// 开头', 400, 'INVALID_PROXY')
+        try:
+            proxy = parse_proxy_url(raw_proxy)
+        except ValueError as error:
+            return err(str(error), 400, 'INVALID_PROXY')
 
         import requests as req
         proxies = {"http": proxy, "https": proxy}
@@ -123,21 +124,24 @@ def test_proxy():
             google_ok = False
 
         jm_ok = False
-        try:
-            from jmcomic.jm_config import JmModuleConfig
-            domains = list(JmModuleConfig.DOMAIN_API_UPDATED_LIST or JmModuleConfig.DOMAIN_API_LIST)
-        except Exception:
-            domains = ['www.cdngwc.net', 'www.cdngwc.club']
+        from jmcomic import JmCryptoTool, JmModuleConfig
+        from common import time_stamp
 
+        domains = list(JmModuleConfig.DOMAIN_API_UPDATED_LIST or JmModuleConfig.DOMAIN_API_LIST)
+        if JmModuleConfig.FLAG_USE_FIX_TIMESTAMP:
+            _, token, tokenparam = JmModuleConfig.get_fix_ts_token_tokenparam()
+        else:
+            token, tokenparam = JmCryptoTool.token_and_tokenparam(time_stamp())
+        headers = {**JmModuleConfig.APP_HEADERS_TEMPLATE, 'token': token, 'tokenparam': tokenparam}
         for domain in domains[:3]:
             try:
                 resp = req.get(
                     f"https://{domain}/setting",
                     timeout=8,
                     proxies=proxies,
-                    headers={"User-Agent": "Mozilla/5.0"},
+                    headers=headers,
                 )
-                if resp.status_code < 500:
+                if resp.status_code == 200:
                     jm_ok = True
                     break
             except Exception:

@@ -16,6 +16,7 @@ from typing import Dict, Optional, Callable, List
 
 from config import DEFAULT_SETTINGS
 from utils.upstream import parse_id
+from utils.local_images import IMAGE_SUFFIXES
 
 _log = logging.getLogger('web.download_manager')
 
@@ -461,28 +462,36 @@ class DownloadManager:
         download_dir = settings.get('download_dir') or DEFAULT_SETTINGS['download_dir']
         if not download_dir or not os.path.isdir(download_dir):
             return False
+        root = Path(download_dir).resolve()
+        zip_dir = root / 'zip'
+
+        def contains_pages(folder):
+            return folder.is_dir() and not folder.is_symlink() and any(
+                page.is_file() and not page.is_symlink() and page.suffix.lower() in IMAGE_SUFFIXES
+                for page in folder.iterdir()
+            )
+
         album = self._db.get_album(jm_id) if self._db else None
         if album:
-            folder, archive = album.get('album_dir'), album.get('zip_path')
-            has_folder = bool(folder and os.path.isdir(folder))
-            has_valid_archive = bool(archive and os.path.isfile(archive) and zipfile.is_zipfile(archive))
-            if not (has_folder or has_valid_archive):
+            folder = Path(album['album_dir']) if album.get('album_dir') else None
+            archive = Path(album['zip_path']) if album.get('zip_path') else None
+            same_folder = folder and folder.parent.resolve() == root
+            same_archive = archive and archive.parent.resolve() == zip_dir
+            if (same_folder or same_archive) and self._db.download_is_partial(jm_id):
                 return False
-            if self._db.download_is_partial(jm_id):
-                return False
-            return True
-        found_zip = self._find_zip_by_prefix(os.path.join(download_dir, 'zip'), jm_id)
-        if found_zip and zipfile.is_zipfile(found_zip):
+            try:
+                if same_folder and contains_pages(folder):
+                    return True
+                if same_archive and not archive.is_symlink() and zipfile.is_zipfile(archive):
+                    return True
+            except OSError as error:
+                _log.info('无法核验 JM%s 已登记的本地文件: %s', jm_id, type(error).__name__)
+        found_zip = self._find_zip_by_prefix(str(zip_dir), jm_id) if not zip_dir.is_symlink() else None
+        if found_zip and not os.path.islink(found_zip) and zipfile.is_zipfile(found_zip):
             return True
         prefix = f'[JM{jm_id}]'
         try:
-            return any(
-                entry.name.startswith(prefix) and entry.is_dir() and any(
-                    page.is_file() and page.suffix.lower() in ('.webp', '.jpg', '.png', '.jpeg', '.gif', '.bmp')
-                    for page in entry.iterdir()
-                )
-                for entry in Path(download_dir).iterdir()
-            )
+            return any(entry.name.startswith(prefix) and contains_pages(entry) for entry in root.iterdir())
         except OSError as error:
             _log.warning('检查 JM%s 下载目录失败: %s', jm_id, type(error).__name__)
             return False
@@ -756,7 +765,13 @@ class DownloadManager:
                 )
                 self._db.add_chapters_batch(aid, manifest['chapters'])
                 self._db.mark_downloaded(aid, task.task_id)
-                self._db.set_download_coverage(aid, manifest['album_complete'], manifest['archive_only'])
+                previous_paths = [prior.get('album_dir'), prior.get('zip_path')]
+                same_root = any(path and Path(path).parent.resolve() in (root, root / 'zip')
+                                for path in previous_paths)
+                self._db.set_download_coverage(aid, manifest['album_complete'],
+                                               manifest.get('prefer_archive', manifest['archive_only']),
+                                               keep_complete=same_root,
+                                               directory_chapters=manifest.get('directory_priority', ()))
                 self._db.set_album_tags(aid, manifest['tags'], 'site')
                 self._db.set_album_metadata(aid, manifest)
                 self._journal(task, 'completed')

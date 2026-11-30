@@ -23,15 +23,12 @@ _DB_PATH = os.path.join(_DB_DIR, 'library.db')
 _LOCAL_COVER_CACHE_DIR = os.path.join(os.path.dirname(__file__), 'cover_cache', 'local')
 
 
-def _ensure_dir():
-    os.makedirs(_DB_DIR, exist_ok=True)
-
-
 class LibraryDB(TagManagerMixin):
     """SQLite 封装，所有方法线程安全。"""
 
     def __init__(self, db_path: str = _DB_PATH):
-        _ensure_dir()
+        if db_path != ":memory:":
+            os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self._db_path = db_path
         # 每个线程持有一个独立 sqlite3.Connection,SQLite WAL + 文件锁负责跨线程/跨进程互斥。
         # 避免了 Python 层 check_same_thread=True 的人工护栏在不同请求/工作线程间报错。
@@ -128,6 +125,13 @@ class LibraryDB(TagManagerMixin):
         coverage_columns = {row[1] for row in conn.execute('PRAGMA table_info(web_download_coverage)')}
         if 'prefers_archive' not in coverage_columns:
             conn.execute('ALTER TABLE web_download_coverage ADD COLUMN prefers_archive INTEGER NOT NULL DEFAULT 0')
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS web_download_directory_chapters (
+                album_id TEXT NOT NULL REFERENCES albums(album_id) ON DELETE CASCADE,
+                sort TEXT NOT NULL,
+                PRIMARY KEY (album_id, sort)
+            )
+        """)
 
         # ── Photo meta cache (for reader numPages) ───────────────────────────────
         conn.execute("""
@@ -409,7 +413,7 @@ class LibraryDB(TagManagerMixin):
                                     and (root is None or os.path.dirname(os.path.realpath(zip_path))
                                          == os.path.join(root, 'zip')))
             album["zip_only"] = album["has_zip"] and not effective_dir
-            album["local_available"] = bool(effective_dir or album["has_zip"])
+            album["local_available"] = bool(album["image_count"] and (effective_dir or album["has_zip"]))
             album["prefer_zip"] = album["has_zip"] and (album["zip_only"] or album["album_id"] in archive_first)
             if not album["local_available"]:
                 album["image_count"] = 0
@@ -491,19 +495,34 @@ class LibraryDB(TagManagerMixin):
         self._get_conn().executemany('DELETE FROM web_download_tasks WHERE task_id = ?',
                                    [(task_id,) for task_id in task_ids])
 
-    def set_download_coverage(self, album_id, album_complete, prefers_archive=False):
-        self._get_conn().execute("""
-            INSERT INTO web_download_coverage (album_id, album_complete, prefers_archive) VALUES (?, ?, ?)
-            ON CONFLICT(album_id) DO UPDATE SET
-                album_complete = MAX(album_complete, excluded.album_complete),
-                prefers_archive = excluded.prefers_archive
-        """, (album_id, int(album_complete), int(prefers_archive)))
+    def set_download_coverage(self, album_id, album_complete, prefers_archive=False, *, keep_complete=True,
+                              directory_chapters=()):
+        conn = self._get_conn()
+        with self.transaction():
+            conn.execute("""
+                INSERT INTO web_download_coverage (album_id, album_complete, prefers_archive) VALUES (?, ?, ?)
+                ON CONFLICT(album_id) DO UPDATE SET
+                    album_complete = MAX(album_complete * ?, excluded.album_complete),
+                    prefers_archive = excluded.prefers_archive
+            """, (album_id, int(album_complete), int(prefers_archive), int(keep_complete)))
+            conn.execute('DELETE FROM web_download_directory_chapters WHERE album_id=?', (album_id,))
+            conn.executemany('INSERT INTO web_download_directory_chapters VALUES (?, ?)',
+                             [(album_id, sort) for sort in directory_chapters])
 
     def download_is_partial(self, album_id):
         result = self._get_conn().execute(
             'SELECT album_complete FROM web_download_coverage WHERE album_id=?', (album_id,)
         ).fetchone()
         return result is not None and not result[0]
+
+    def download_prefers_archive(self, album_id):
+        row = self._get_conn().execute(
+            'SELECT prefers_archive FROM web_download_coverage WHERE album_id=?', (album_id,)).fetchone()
+        return bool(row and row[0])
+
+    def directory_chapter_overrides(self, album_id):
+        return {row[0] for row in self._get_conn().execute(
+            'SELECT sort FROM web_download_directory_chapters WHERE album_id=?', (album_id,))}
 
     # ── Download history ───────────────────────────────────────────────────────
 
@@ -530,13 +549,18 @@ class LibraryDB(TagManagerMixin):
             return 0
 
         zip_dir = os.path.join(download_dir, 'zip')
-        scanned = {}
+        directories = {}
+        scanned_archives = {}
         archive_first = {row[0] for row in self._get_conn().execute(
             'SELECT album_id FROM web_download_coverage WHERE prefers_archive=1')}
-        known_dirs = {
-            os.path.realpath(row['album_dir']): row['album_id']
-            for row in self.list_albums() if row['album_dir'] and row['album_id']
-        }
+        directory_priority = {}
+        for aid, sort in self._get_conn().execute('SELECT album_id, sort FROM web_download_directory_chapters'):
+            directory_priority.setdefault(aid, set()).add(sort)
+        known = self.list_albums()
+        known_dirs = {os.path.realpath(row['album_dir']): row['album_id']
+                      for row in known if row['album_dir'] and row['album_id']}
+        known_archives = {row['album_id']: os.path.realpath(row['zip_path'])
+                          for row in known if row['zip_path'] and row['album_id']}
         try:
             with os.scandir(download_dir) as scan:
                 entries = sorted(e.name for e in scan if e.is_dir(follow_symlinks=False)
@@ -549,9 +573,11 @@ class LibraryDB(TagManagerMixin):
             path = os.path.join(download_dir, name)
             found = self._scan_album_dir(path, name, known_dirs.get(os.path.realpath(path)))
             if found:
-                scanned.setdefault(found['album_id'], (found, name))
+                directories.setdefault(found['album_id'], (found, name))
 
         try:
+            if os.path.islink(zip_dir):
+                raise FileNotFoundError(zip_dir)
             with os.scandir(zip_dir) as scan:
                 archives = sorted(e.name for e in scan if e.is_file(follow_symlinks=False)
                                   and e.name.endswith('.zip'))
@@ -565,21 +591,44 @@ class LibraryDB(TagManagerMixin):
             if not match:
                 continue
             aid = match[1]
-            prior = scanned.get(aid)
-            if prior and (aid not in archive_first or not prior[0]['album_dir'] or prior[0].get('archive_selected')):
+            path = os.path.join(zip_dir, name)
+            if aid in scanned_archives and os.path.realpath(path) != known_archives.get(aid):
                 continue
-            found = self._scan_album_zip(os.path.join(zip_dir, name), name, aid)
+            found = self._scan_album_zip(path, name, aid)
             if found:
-                if prior:
-                    found['album_dir'] = prior[0]['album_dir']
-                    found['archive_selected'] = True
-                scanned[aid] = (found, name)
-        for aid, (found, name) in scanned.items():
-            found.pop('archive_selected', None)
+                scanned_archives[aid] = (found, name)
+        all_ids = dict.fromkeys([*directories, *scanned_archives])
+        for aid in all_ids:
+            directory, dir_name = directories.get(aid, (None, ''))
+            archive, zip_name = scanned_archives.get(aid, (None, ''))
+            found = self._merge_scanned_sources(directory, archive, aid in archive_first,
+                                                directory_priority.get(aid, ()))
             self._save_scanned_album(found)
             if progress_callback:
-                progress_callback(aid, name)
-        return len(scanned)
+                progress_callback(aid, dir_name or zip_name)
+        return len(all_ids)
+
+    @staticmethod
+    def _merge_scanned_sources(directory, archive, archive_first, directory_priority):
+        if not directory or not archive:
+            if directory:
+                directory['zip_path'] = None
+            return directory or archive
+        primary, fallback = (archive, directory) if archive_first else (directory, archive)
+        chapters = {chapter['sort']: chapter for chapter in fallback['chapters']}
+        chapters.update((chapter['sort'], chapter) for chapter in primary['chapters'])
+        if archive_first:
+            chapters.update((chapter['sort'], chapter) for chapter in directory['chapters']
+                            if chapter['sort'] in directory_priority)
+        return {
+            **primary,
+            'album_dir': directory['album_dir'],
+            'zip_path': archive['zip_path'],
+            'chapters': list(chapters.values()),
+            'chapter_count': len(chapters),
+            'image_count': sum(chapter['local_image_count'] for chapter in chapters.values()),
+            'mtime': max(directory['mtime'], archive['mtime']),
+        }
 
     def _save_scanned_album(self, album):
         aid = album['album_id']
@@ -630,15 +679,11 @@ class LibraryDB(TagManagerMixin):
                         directory = self._scan_album_dir(entry.path, entry.name, album_id)
         except OSError:
             pass
-        coverage = self._get_conn().execute(
-            'SELECT prefers_archive FROM web_download_coverage WHERE album_id=?', (album_id,)).fetchone()
-        if directory and (coverage is None or not coverage[0]):
-            return directory
-        zip_path = self._find_zip_by_prefix(os.path.join(download_dir, 'zip'), album_id)
+        zip_dir = os.path.join(download_dir, 'zip')
+        zip_path = self._find_zip_by_prefix(zip_dir, album_id, existing.get('zip_path') if existing else None)
         archive = self._scan_album_zip(zip_path, os.path.basename(zip_path), album_id) if zip_path else None
-        if archive and directory:
-            archive['album_dir'] = directory['album_dir']
-        return archive or directory
+        return self._merge_scanned_sources(directory, archive, self.download_prefers_archive(album_id),
+                                           self.directory_chapter_overrides(album_id))
 
     def _scan_album_dir(self, entry_path: str, entry_name: str, known_id=None) -> dict | None:
         """扫描一个漫画目录，返回 album_data dict（含 chapters）。"""
@@ -666,7 +711,7 @@ class LibraryDB(TagManagerMixin):
             _log.warning(f"扫描 {entry_path} 失败: {e}")
             return None
 
-        if not images:
+        if not images and not known_id:
             return None
 
         aid_match = re.search(r'JM(\d+)', entry_name)
@@ -697,12 +742,10 @@ class LibraryDB(TagManagerMixin):
         if album_id:
             cover_cache_path = os.path.join(_LOCAL_COVER_CACHE_DIR, f'{album_id}.png')
 
-        first_image = min(images, key=image_sort_key)
-        first_image_path = os.path.join(entry_path, first_image)
         # 顺手写封面缓存
-        if album_id and not os.path.exists(cover_cache_path):
+        if images and not os.path.exists(cover_cache_path):
             try:
-                with open(first_image_path, 'rb') as src:
+                with open(os.path.join(entry_path, min(images, key=image_sort_key)), 'rb') as src:
                     atomic_cache_write(cover_cache_path, src.read())
             except OSError:
                 cover_cache_path = None
@@ -737,9 +780,7 @@ class LibraryDB(TagManagerMixin):
                     return None
                 stat = os.fstat(zf.fp.fileno())
                 images = archive_image_names(zf)
-                if not images:
-                    return None
-                if not os.path.exists(cover_cache_path):
+                if images and not os.path.exists(cover_cache_path):
                     try:
                         atomic_cache_write(cover_cache_path, zf.read(min(images, key=image_sort_key)))
                     except ARCHIVE_READ_ERRORS:
@@ -773,9 +814,12 @@ class LibraryDB(TagManagerMixin):
         }
 
     @staticmethod
-    def _find_zip_by_prefix(zip_dir: str, album_id: str) -> str | None:
-        if not os.path.isdir(zip_dir):
+    def _find_zip_by_prefix(zip_dir: str, album_id: str, registered: str | None = None) -> str | None:
+        if os.path.islink(zip_dir) or not os.path.isdir(zip_dir):
             return None
+        if (registered and not os.path.islink(registered) and os.path.isfile(registered)
+                and os.path.dirname(os.path.realpath(registered)) == os.path.realpath(zip_dir)):
+            return registered
         prefix = f'[JM{album_id}]'
         try:
             for entry in sorted(os.listdir(zip_dir)):

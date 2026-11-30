@@ -1,7 +1,7 @@
 # JMComic Web 全面排查与修复交接文档（FIX_PROGRESS.md）
 
 > 本文档为完整交接与进度追踪文档，包含**已完成项、Git 检查点、全部未完成缺陷的详尽审计细节（文件/行号/触发条件/根因/修复方案/实测证据）、已有测试约束及验证脚本路径**。
-> 接手 AI 可直接按 Stage 2 → Stage 3 → Stage 4 → Stage 5 继续实施，无需重新审计。
+> Stage 1–5 的实现与回归现已落在目标分支。第四节保留原审计依据，最终验证记录见第五节。
 
 ---
 
@@ -15,7 +15,7 @@
 - **自动化测试目录**：`/home/jiangxing/JMComic-Crawler-Python/web/tests/`
 - **Python 虚拟环境**：`/home/jiangxing/JMComic-Crawler-Python/web/venv/bin/python`
 - **前期完整审计报告（只读参考）**：`/home/jiangxing/.gemini/antigravity/brain/3d677723-8cd2-49b5-ad24-43da24ff135c/audit_report.md`
-- **隔离环境动态复现脚本（可直接复跑验证修复效果）**：
+- **原隔离环境动态审计脚本（最终回放见第五节）**：
   - 后端 23 项复现脚本：`/home/jiangxing/.gemini/antigravity/brain/3d677723-8cd2-49b5-ad24-43da24ff135c/scratch/verify_backend.py`
   - 前端/阅读器 Playwright 复现脚本 1：`/home/jiangxing/.gemini/antigravity/brain/3d677723-8cd2-49b5-ad24-43da24ff135c/scratch/verify_frontend_e2e.py`
   - 前端/阅读器 Playwright 复现脚本 2：`/home/jiangxing/.gemini/antigravity/brain/3d677723-8cd2-49b5-ad24-43da24ff135c/scratch/verify_frontend_part2.py`
@@ -52,18 +52,19 @@ git -c user.name="Audit Fixer" -c user.email="audit@local" commit -m "..."
 | --- | --- | --- | --- |
 | Checkpoint 0 | 修复前 `web/` 源码基线快照 | `6566bb5` | 已通过（94 Py + 30 SDK + Node + tsc） |
 | **Stage 1（已完成）** | 后端安全、设置校验、客户端生命周期、收藏分页与 401 刷新、排行/搜索校验、封面安全与解扰、`app.py`/`cache_files.py` | `dc84552` | **已通过**（104 Py + 30 SDK + Node 全绿，新增 `web/tests/test_audit_stage1_backend_routes.py` 10 项测试） |
-| **Stage 2（已验证）** | 后端核心：`tag_manager.py`、`db.py`、`download_storage.py`、`download_manager.py`、`migrate_to_db.py`、`api_album.py`、`api_download.py`、`api_stream.py`、`api_local.py` | `2c8842f` | 115 项 Web、30 项 SDK、21 项 Node 测试通过 |
-| Stage 3 | 前端核心：`client.ts`、`routerStore.ts`、`main.tsx`、`transferStore.ts`、`selectionStore.ts`、`authStore.ts`、`libraryStore.ts`、`bookmarkStore.ts`、`coverLoader.ts`、`format.ts`、`tagLogic.ts`、`queueParser.ts`、`BookTagModal.tsx`、`TagStudioModal.tsx`、`OnlineBatchBar.tsx`、`Pagination.tsx`、`TransferDrawer.tsx` | `c264b11` | TypeScript、生产构建、27 项 Node 测试及导航浏览器回归 |
-| Stage 4 | 前端页面与阅读器：全部 9 个页面 + `ReaderView.tsx` + `scrollPhysics.ts` + 前端构建至 `web/static/` | 见本台账更新所在的提交 | 类型检查、生产构建及 4 项新增 Chromium 回归通过 |
-| Stage 5（进行中） | 独立复审、动态验证、完整回归和最终台账 | 待提交 | 正在核对复审发现 |
+| **Stage 2（已完成）** | 后端核心：`tag_manager.py`、`db.py`、`download_storage.py`、`download_manager.py`、`migrate_to_db.py`、`api_album.py`、`api_download.py`、`api_stream.py`、`api_local.py` | `2c8842f` | 115 项 Web、30 项 SDK、21 项 Node 测试通过 |
+| **Stage 3（已完成）** | 前端核心：`client.ts`、`routerStore.ts`、`main.tsx`、`transferStore.ts`、`selectionStore.ts`、`authStore.ts`、`libraryStore.ts`、`bookmarkStore.ts`、`coverLoader.ts`、`format.ts`、`tagLogic.ts`、`queueParser.ts`、`BookTagModal.tsx`、`TagStudioModal.tsx`、`OnlineBatchBar.tsx`、`Pagination.tsx`、`TransferDrawer.tsx` | `c264b11` | TypeScript、生产构建、27 项 Node 测试及导航浏览器回归 |
+| **Stage 4（已完成）** | 前端页面与阅读器：全部 9 个页面 + `ReaderView.tsx` + `scrollPhysics.ts` + 前端构建至 `web/static/` | `6c104f4` | 类型检查、生产构建、120 项 Web 回归及 4 项新增 Chromium 用例通过 |
+| **Stage 5（已完成）** | 独立复审、追加修复、动态验证和最终回归 | 本台账更新所在的提交 | 133 项 Web、30 项 SDK、27 项 Node 通过，18 个后端动态场景及 25 个浏览器场景未复现原缺陷 |
 
 ### 接管实施记录
 
 - Stage 1 复核确认 `dc84552` 与 `896a09e` 均在目标分支，重跑交接基线通过 104 项 Web、30 项 SDK 和 21 项 Node 测试。
 - Stage 2 以合成 PNG/JPEG 与临时 SQLite 数据库新增 11 项回归，覆盖标签事务与并发、归档重扫、缓存过期、混合章节与条件请求、后台同步恢复、删除互斥、导出、损坏归档和下载队列。迁移 CLI 的 `--help` 实测通过。
 - ZIP 增量重建逐项完成旧文件的校验后写入新包。目录与 ZIP 共用章节识别及排序。PDF 和长图在现有暂存发布流程中生成，单章导出使用含章节编号的文件名。
-- Stage 4 修复页面失败恢复、章节入口、书架删除同步及阅读器交互，已重建静态产物。复审发现的跨存储一致性问题将在 Stage 5 处理。
 - Stage 3 补齐路由返回、取消分类、下载事件一致性、账户缓存、标签编辑及覆层交互。手动标签按规范名展示，保存继续使用原始拼写。浏览器验证使用 `web/tests/isolated_web.py` 的合成图片与模拟上游。
+- Stage 4 修复页面失败恢复、章节入口、书架删除同步及阅读器交互，重建静态产物。Stage 5 保留同本书的章节选择入口，同时将书签写入绑定至成功解析的当前路由。
+- 独立复审发现的跨阶段缺陷已修复。重扫、详情和读图采用同一套逐章来源优先级。追加下载保留未更新章节的有效归档图片，更换后缀按页面编号更新。导出分批生成，清理过时分卷前验证内容指纹。根目录切换、空目录重扫、代理探测、收藏写入 401、空分页回退、保存时并行编辑与离线图片缓存均有修正。
 
 ---
 
@@ -75,8 +76,8 @@ git -c user.name="Audit Fixer" -c user.email="audit@local" commit -m "..."
 - **[P0-2] `PUT /api/settings` YAML 注入与持久化 DoS**：`option_builder.py` 新增 `validate_settings_updates` + `_coerce_int` 安全转义；`api_settings.py` 校验键白名单/类型/范围并预演 `build_option`，非法输入返回 400。
 - **[P0-3] `GET /api/local/dir-image` 非图片文件泄露 & `safe_join` 空字节 500**：`utils/security.py` 拦截 `\x00` 与 `.` 并统一抛 `UnsafePathError`；`api_local.py` 限制单层非保留目录（拒绝 `zip`/`.jmcomic-staging`）及图片扩展名白名单。
 - **[P0-7] `GET /api/favorites` 恒返回 `current_page: 1`**：`utils/serialize.py` `serialize_favorites_page` 支持 `requested_page`；`api_favorites.py` 透传 `page_num` 并校验 `page >= 1`（非法返回 400）。
-- **[P0-8 后端部分] 保存无关设置静默登出**：`jm_client_manager.invalidate(..., keep_auth=True)`；`api_settings.py` 仅在 `proxy`/`client_impl`/`jm_username`/`jm_password` 变化时销毁登录态，变更 `download_dir` 时自动 `os.makedirs`。（前端同步待 Stage 4 `SettingsPage.tsx`）
-- **[P1-1 / P2-10 的 `option_builder.py` 部分]**：修复 `build_option_with_extras` 的 4 空格 YAML 语法错误与 `{{Aid}}` 双括号，保留 `custom_image_filename` 并优先使用 `photo.album_index`。（下载管线接入待 Stage 2）
+- **[P0-8 后端部分] 保存无关设置静默登出**：`jm_client_manager.invalidate(..., keep_auth=True)`；`api_settings.py` 仅在 `proxy`/`client_impl`/`jm_username`/`jm_password` 变化时销毁登录态，变更 `download_dir` 时自动 `os.makedirs`。（前端同步见 Stage 4 的 `SettingsPage.tsx`）
+- **[P1-1 / P2-10 的 `option_builder.py` 部分]**：修复 `build_option_with_extras` 的 4 空格 YAML 语法错误与 `{{Aid}}` 双括号，保留 `custom_image_filename` 并优先使用 `photo.album_index`。（Web 导出管线见 Stage 2 和 Stage 5）
 - **[P1-2] 封面回退解扰参数错误**：`api_cover.py` 从 `/media/photos/{photo_id}/{img_name}` URL 提取真实 `photo_id` 与无后缀文件名传入 `_descramble_image`，并 `parse_id` 规范化 `album_id`。
 - **[P2-5] 收藏状态/增删接口 401 未刷新会话**：`api_favorites.py` `_favorite_result` 补齐 `_auth_rejected` → `refresh_auth_client` 重试。
 - **[P2-6] `jm_client_manager` 签名共享漏检设置变更**：拆分为 `_public_signature` 与 `_auth_signature` 独立检测，快路径同步生效；补全 `authenticate` 登录后异常的会话关闭清理；修复 `get_cdn_domain()` 不触发网络初始化。
@@ -85,9 +86,9 @@ git -c user.name="Audit Fixer" -c user.email="audit@local" commit -m "..."
 
 ---
 
-## 四、待完成缺陷详尽技术清单（供接手直接实施）
+## 四、已处理缺陷的原始技术清单
 
-### Stage 2 — 后端核心修复清单
+### Stage 2 已完成 · 后端核心
 
 > **已核查的环境信息**：`web/venv` 中已安装 `Pillow 12.2.0`，**未安装 `img2pdf`**。
 > **已核查的现有测试约束**：`web/tests/test_tags.py:97` 明确断言 `update_tag_rule({'action': 'rename', 'name': '校园', 'target': '校園'})`（简繁同义别名重命名）必须抛出 `ValueError`！因此修复纯大小写重命名时，**仅放行 `target.casefold() == name.casefold() and target != name`**（纯 ASCII/大小写拼写变更），不要放行简繁同义别名。
@@ -155,7 +156,7 @@ git -c user.name="Audit Fixer" -c user.email="audit@local" commit -m "..."
 
 ---
 
-### Stage 3 — 前端核心、Stores、工具与共享组件修复清单
+### Stage 3 已完成 · 前端状态、工具与共享组件
 
 1. **[P0-5] `web/frontend/src/stores/routerStore.ts:54, 64, 97`**（浏览器实测确认白屏）：封装 `safeDecodeURIComponent`，捕获 `URIError` 回退原串。
 2. **[P1-15] `web/frontend/src/stores/routerStore.ts:142-192`**：维护覆盖层返回栈（或正确保留 `lastRootHash`），避免 `#local/<id>` 与 `#album/<id>` 互跳后 `navigateBackFromOverlay` 相互覆盖 `parentHash` 陷入死循环。
@@ -180,7 +181,7 @@ git -c user.name="Audit Fixer" -c user.email="audit@local" commit -m "..."
 
 ---
 
-### Stage 4 — 前端页面、阅读器修复与静态产物重建清单
+### Stage 4 已完成 · 页面、阅读器与静态产物
 
 1. **[P0-4] `LocalDetailPage.tsx:33-37, 279-299`**（浏览器实测确认 1s 167 次请求）：`useEffect` 增加 `!library.error && !library.unavailable` 守卫并补充错误重试 UI；`!book.local_available` 时禁用章节卡片；单章页数用 `book.chapter_counts?.[ch] ?? (chapters.length === 1 ? book.image_count : 0)`；删书时同步 `removeRecentReading` 与 `invalidateLocalCoverCache`。
 2. **[P0-8 前端] & [P2-15] `SettingsPage.tsx:26-59, 88-97`**（浏览器实测确认无限转圈 & 登出不同步）：`GET /api/settings` 失败显示错误卡片与重试按钮；保存成功后调用 `setDedupSimilar(Boolean(updated.dedup_similar))`、`void checkAuthStatus()`、清理视图缓存，且当 `download_dir` 变化时 `void loadLocalLibrary({ force: true })`。
@@ -205,9 +206,21 @@ git -c user.name="Audit Fixer" -c user.email="audit@local" commit -m "..."
 
 ---
 
-## 五、Stage 5 最终验收标准
+## 五、Stage 5 最终验收记录
 
-1. `cd web/frontend && ./node_modules/.bin/tsc --noEmit && npm run build` 零报错。
-2. `bash web/tests/run-regression.sh` 全量通过（含 Stage 1–4 新增的所有 Python、Node、Playwright 回归用例）。
-3. 重新运行 3 个动态复现脚本（`verify_backend.py`、`verify_frontend_e2e.py`、`verify_frontend_part2.py`），确认原已复现缺陷全部转绿（不再复现），且零真实用户文件被修改。
-4. 更新本 `FIX_PROGRESS.md` 台账所有条目为 `已完成`，并输出最终修复报告。
+### 完整回归与构建
+
+- `bash web/tests/run-regression.sh` 通过 133 项 Web Python 测试（内含 30 项 Chromium 浏览器用例）、30 项 SDK 去重测试、27 项 Node 测试。
+- `./node_modules/.bin/tsc --noEmit` 和 `npm run build` 通过，已更新 `web/static/`。迁移 CLI 的 `--help` 正常退出。
+- 新增的回归覆盖标签批处理回滚、并发下载与流式状态、混合存储逐章选源、旧卷恢复、封面条件请求、失败页显式重试、切章取消、滚动和分卷文件归属等场景。
+
+### 后端动态验证
+
+- 从原 `verify_backend.py` 回放 18 个允许的功能场景，零复现、零执行错误。旧收藏会话替身补充了刷新后可返回的布尔值。
+- 三项攻击式复现通过现有 Stage 1 防御回归验证。旧下载进度脚本使用空 SDK 对象，旧代理脚本假定空代理返回成功。这两项改由仓库内的并发累计字节、空代理拒绝及探测状态断言验证。
+
+### 浏览器端到端与独立复审
+
+- 两份原浏览器脚本使用临时适配副本回放，分别覆盖 17 和 8 个场景，全部未复现。适配项为链接角色、等待标签加载、卷轴设置键、阅读模式选择器、浏览器焦点触发方式和合成作品元数据。
+- 只读独立复审的发现已通过追加修改和回归验证。最终浏览器回归全部走临时 SQLite、模拟上游和合成图片。测试也为内置画册提供同类型的合成页面。
+- 仅提交 `web/` 与本台账的工作范围。已有 SDK、文档及配置改动保留在用户原工作区。

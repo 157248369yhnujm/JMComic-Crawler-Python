@@ -23,10 +23,13 @@ def archive_image_names(archive):
             if not entry.is_dir() and is_image_name(entry.filename)}
 
 
+def image_chapter(name):
+    prefix, sep, _ = os.path.basename(name).partition('_')
+    return prefix.zfill(3) if sep and prefix.isascii() and prefix.isdigit() else '001'
+
+
 def group_chapter_images(names):
     chapters = {}
     for name in sorted(names, key=image_sort_key):
-        prefix, sep, _ = os.path.basename(name).partition('_')
-        chapter = prefix.zfill(3) if sep and prefix.isascii() and prefix.isdigit() else '001'
-        chapters.setdefault(chapter, []).append(name)
+        chapters.setdefault(image_chapter(name), []).append(name)
     return chapters

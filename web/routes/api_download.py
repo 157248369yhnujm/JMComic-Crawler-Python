@@ -115,8 +115,9 @@ def get_download_status(task_id):
         if task is None:
             return err('任务不存在', 404)
         return jsonify({"success": True, "data": task.to_dict()})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)})
+    except Exception:
+        _log.exception('无法读取下载任务')
+        return err('无法读取下载任务', 500)
 
 
 @download_bp.route('/api/download/list', methods=['GET'])
@@ -132,8 +133,9 @@ def list_downloads():
                 "active_count": sum(1 for t in tasks if t.status in ('pending', 'queued', 'running'))
             }
         })
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)})
+    except Exception:
+        _log.exception('无法读取下载列表')
+        return err('无法读取下载列表', 500)
 
 
 @download_bp.route('/api/download/cancel/<task_id>', methods=['POST'])
@@ -147,8 +149,9 @@ def cancel_download(task_id):
         if manager.get_task(task_id) is None:
             return err('任务不存在', 404)
         return err('任务当前无法取消', 409)
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)})
+    except Exception:
+        _log.exception('取消下载失败')
+        return err('取消下载失败', 500)
 
 
 @download_bp.route('/api/download/cancel-all', methods=['POST'])
@@ -158,8 +161,9 @@ def cancel_all_downloads():
         manager = get_manager()
         result = manager.cancel_all_tasks()
         return jsonify({"success": True, "data": result})
-    except Exception as e:
-        return jsonify({"success": False, "error": f"取消全部下载失败: {str(e)}"})
+    except Exception:
+        _log.exception('取消全部下载失败')
+        return err('取消全部下载失败', 500)
 
 
 @download_bp.route('/api/download/history', methods=['DELETE'])
@@ -169,5 +173,6 @@ def clear_history():
         manager = get_manager()
         count = manager.clear_history()
         return jsonify({"success": True, "data": {"cleared": count}})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)})
+    except Exception:
+        _log.exception('清理下载历史失败')
+        return err('清理下载历史失败', 500)

@@ -285,6 +285,7 @@ export const BookTagModal: React.FC<BookTagModalProps> = ({
                   key={cand.name}
                   type="button"
                   className={`folio-tag-chip selectable ${checked ? 'checked' : ''}`}
+                  aria-pressed={checked}
                   onClick={() => {
                     if (isSingle) {
                       setManualTags((prev) => {
