@@ -61,8 +61,16 @@ export const SettingsPage: React.FC = () => {
     if (!form || saving) return;
     setSaving(true);
     try {
-      const updated = await api.updateSettings(form);
-      setForm((current) => current === form ? updated : current);
+      const changed = (Object.keys(form) as Array<keyof UserSettings>)
+        .filter((key) => form[key] !== saved?.[key]);
+      if (!changed.length) return;
+      const updates = Object.fromEntries(changed.map((key) => [key, form[key]]));
+      const updated = await api.updateSettings(updates);
+      setForm((current) => {
+        if (!current || current === form) return updated;
+        const editsWhileSaving = Object.entries(current).filter(([key, value]) => value !== form[key as keyof UserSettings]);
+        return { ...updated, ...Object.fromEntries(editsWhileSaving) };
+      });
       setSaved(updated);
       setDedupSimilar(Boolean(updated.dedup_similar));
       invalidateViewCache('');

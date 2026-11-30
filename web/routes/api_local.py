@@ -139,6 +139,18 @@ def _archive_chapters(path):
         return group_chapter_images(archive_image_names(archive)) if archive else {}
 
 
+def _archive_preference(album_id):
+    library = current_app.config.get('library_db')
+    if library and library.download_prefers_archive(album_id):
+        return True, library.directory_chapter_overrides(album_id)
+    return False, set()
+
+
+def _choose_chapter_images(directory, archive, sort, archive_first):
+    first, second = (archive, directory) if archive_first else (directory, archive)
+    return first.get(sort) or second.get(sort, [])
+
+
 def _zip_page(data, filename, stat, path):
     response = make_response(send_file(io.BytesIO(data), download_name=os.path.basename(filename),
                                        conditional=False))
@@ -216,6 +228,14 @@ def _find_zip_for_album(album_id: str, album_title: str) -> str | None:
         zip_dir_mtime = os.stat(zip_dir).st_mtime_ns if os.path.isdir(zip_dir) else 0
     except OSError:
         zip_dir_mtime = 0
+    from db import LibraryDB
+    library = current_app.config.get('library_db')
+    record = library.get_album(album_id) if library else None
+    registered = record.get('zip_path') if record else None
+    if (registered and not os.path.islink(registered) and os.path.isfile(registered)
+            and os.path.dirname(os.path.realpath(registered)) == os.path.realpath(zip_dir)):
+        return registered
+
     cache_key = (os.path.abspath(zip_dir), album_id, zip_dir_mtime)
     with _zip_find_cache_lock:
         hit = _zip_find_cache.get(cache_key)
@@ -223,26 +243,7 @@ def _find_zip_for_album(album_id: str, album_title: str) -> str | None:
             if hit[0] is None or os.path.isfile(hit[0]):
                 return hit[0]
 
-    # 未命中 → 扫描
-    zip_path = None
-    if os.path.isdir(zip_dir):
-        safe_title = album_title.replace('/', '_').replace('\\', '_').replace(':', '_') \
-                                .replace('*', '_').replace('?', '_').replace('"', '_') \
-                                .replace('<', '_').replace('>', '_').replace('|', '_')
-        exact_path = os.path.join(zip_dir, f'[JM{album_id}] {safe_title}.zip')
-        if os.path.isfile(exact_path) and not os.path.islink(exact_path):
-            zip_path = exact_path
-        else:
-            prefix = f'[JM{album_id}]'
-            try:
-                for entry in os.listdir(zip_dir):
-                    candidate = os.path.join(zip_dir, entry)
-                    if (entry.startswith(prefix) and entry.endswith('.zip')
-                            and not os.path.islink(candidate) and os.path.isfile(candidate)):
-                        zip_path = candidate
-                        break
-            except OSError as e:
-                _log.warning(f'扫描 {zip_dir} 失败: {e}')
+    zip_path = LibraryDB._find_zip_by_prefix(zip_dir, album_id)
 
     with _zip_find_cache_lock:
         _zip_find_cache[cache_key] = (zip_path, time.time())
@@ -567,12 +568,18 @@ def check_local_by_id(album_id):
     directory = _directory_chapters(album_dir)
     if not archive and not directory:
         return ok({'has_local': False, 'album_id': album_id})
+    archive_first, overrides = _archive_preference(album_id)
     return ok({
         'has_local': True,
         'album_id': album_id,
         'mode': 'zip' if archive else 'dir',
         'chapters': sorted(archive or directory, key=int),
         'directory_chapters': sorted(directory, key=int),
+        'prefer_zip': bool(archive and (not directory or archive_first)),
+        'zip_preferred_chapters': sorted(
+            (sort for sort in archive if sort not in directory or (archive_first and sort not in overrides)),
+            key=int,
+        ),
         'album_dir': os.path.basename(album_dir) if directory else None,
     })
 
@@ -828,11 +835,12 @@ def get_local_album_info(album_id):
         album_dir = _find_album_dir(title, album_id)
         archive = _archive_chapters(_find_zip_for_album(album_id, title))
         directory = _directory_chapters(album_dir)
+        archive_first, overrides = _archive_preference(album_id)
         chapters = []
         for episode in episodes:
             pid, sort = episode['photo_id'], str(episode['sort']).zfill(3)
             if pid:
-                images = directory.get(sort) or archive.get(sort, [])
+                images = _choose_chapter_images(directory, archive, sort, archive_first and sort not in overrides)
                 chapters.append({'photo_id': pid, 'sort': sort, 'local_image_count': len(images),
                                  'is_local': bool(images)})
 
@@ -864,7 +872,9 @@ def check_local_photo(album_id, photo_id):
 
         album_dir = _find_album_dir(title, album_id)
         zip_path = _find_zip_for_album(album_id, title)
-        images = _directory_chapters(album_dir).get(sort) or _archive_chapters(zip_path).get(sort, [])
+        archive_first, overrides = _archive_preference(album_id)
+        images = _choose_chapter_images(_directory_chapters(album_dir), _archive_chapters(zip_path),
+                                        sort, archive_first and sort not in overrides)
         return ok({
             'album_id': album_id, 'photo_id': photo_id, 'ep_sort': sort, 'album_dir': album_dir,
             'has_zip': bool(zip_path), 'local_images': images, 'has_local_files': bool(images),
@@ -885,34 +895,43 @@ def serve_local_image(album_id, photo_id, page_index):
     except ValueError as error:
         return err(str(error), 400, 'INVALID_ID')
     try:
-        try:
-            title, episodes = _local_album_metadata(album_id)
-            sort = _photo_chapter(episodes, photo_id)
-            if sort is None and title:
-                title, episodes = _fetch_album_meta(album_id)
-                sort = _photo_chapter(episodes, photo_id)
-        except Exception as error:
-            _log.info('JM%s 本地图片元数据不可用: %s', album_id, type(error).__name__)
-            sort = None
-        if sort is not None:
+        def local_image(title, sort):
+            if sort is None:
+                return None
             album_dir = _find_album_dir(title, album_id)
-            candidates = _directory_chapters(album_dir).get(sort, [])
-            if page_index < len(candidates):
-                try:
-                    return send_file(os.path.join(album_dir, candidates[page_index]))
-                except OSError as error:
-                    _log.info('本地图片 JM%s 读取失败: %s', album_id, type(error).__name__)
             zip_path = _find_zip_for_album(album_id, title)
+            archive_first, overrides = _archive_preference(album_id)
+            directory = _directory_chapters(album_dir).get(sort, [])
+            if directory and (not archive_first or sort in overrides):
+                if page_index < len(directory):
+                    return send_file(os.path.join(album_dir, directory[page_index]))
+                return None
             if zip_path:
                 try:
                     with borrow_archive(zip_path) as archive:
                         if archive:
                             candidates = group_chapter_images(archive_image_names(archive)).get(sort, [])
-                            if page_index < len(candidates):
+                            if candidates:
+                                if page_index >= len(candidates):
+                                    return None
                                 name = candidates[page_index]
                                 return _zip_page(archive.read(name), name, os.fstat(archive.fp.fileno()), zip_path)
                 except ARCHIVE_READ_ERRORS as error:
                     _log.warning('JM%s ZIP 图片无法读取: %s', album_id, type(error).__name__)
+            if page_index < len(directory):
+                return send_file(os.path.join(album_dir, directory[page_index]))
+            return None
+
+        library = current_app.config.get('library_db')
+        record = library.get_album(album_id) if library else None
+        sort = _photo_chapter(library.list_chapters(album_id), photo_id) if record else None
+        if sort is not None:
+            try:
+                response = local_image(record['title'], sort)
+                if response is not None:
+                    return response
+            except OSError as error:
+                _log.info('JM%s 本地图片读取失败: %s', album_id, type(error).__name__)
 
         # ---- 在线图磁盘缓存快速路径 ----
         # 不依赖 album/photo 元数据即可命中，缓存命中即毫秒级返回（多标签/重启后同样快速）
@@ -928,6 +947,15 @@ def serve_local_image(album_id, photo_id, page_index):
                 return resp
         except OSError:
             pass
+
+        if sort is None:
+            try:
+                title, episodes = _fetch_album_meta(album_id)
+                response = local_image(title, _photo_chapter(episodes, photo_id))
+                if response is not None:
+                    return response
+            except Exception as error:
+                _log.info('JM%s 本地图片元数据不可用: %s', album_id, type(error).__name__)
 
         # ---- 回退：CDN 在线获取（复用共享 client + photo 详情 LRU，跳过重复建 client / JM API） ----
         photo_detail = _fetch_photo_detail_online(photo_id)

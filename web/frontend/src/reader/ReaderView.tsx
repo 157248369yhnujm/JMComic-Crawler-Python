@@ -209,6 +209,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
   const curPgRef = useRef<number>(0);
   curPgRef.current = curPg;
   const sessionRef = useRef<ResolvedBookSession | null>(null);
+  const sessionBookKey = useRef('');
+  const resolvedQuery = useRef('');
   sessionRef.current = session;
 
   // Pan dragging state for zoomed single/spread mode
@@ -623,6 +625,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
   const folderIdParam = query.get('folder_id') || '';
 
   const queryIdentity = query.toString();
+  const hybrid = query.get('hybrid') === '1';
 
   // Load book / chapter metadata
   useEffect(() => {
@@ -635,6 +638,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     chapterAbortRef.current = controller;
 
     setLoading(true);
+    const bookKey = JSON.stringify([editionParam, dirParam, aidParam, titleParam]);
+    if (sessionBookKey.current !== bookKey) setSession(null);
+    sessionBookKey.current = bookKey;
     deletedSessionRef.current = null;
     setLoadError(null);
     setPageDims({});
@@ -652,6 +658,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             : 0;
 
           if (controller.signal.aborted) return;
+          resolvedQuery.current = queryIdentity;
           setSession({
             kind: 'edition',
             storageKey,
@@ -667,9 +674,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           return;
         }
 
+        let resolvedDir = dirParam;
+        let resolvedChapter = chapterParam;
+        const hybridChapters = new Set<string>();
+        if (hybrid && aidParam) {
+          const local = await api.checkLocal(aidParam, { signal: controller.signal });
+          if (controller.signal.aborted) return;
+          const zip = local.mode === 'zip' ? local.chapters || [] : [];
+          const directory = local.directory_chapters ?? (local.mode === 'dir' ? local.chapters || [] : []);
+          for (const chapter of [...directory, ...zip]) hybridChapters.add(chapter);
+          const sorted = [...hybridChapters].sort((a, b) => Number(a) - Number(b));
+          resolvedChapter = hybridChapters.has(chapterParam) ? chapterParam : sorted[0] || chapterParam;
+          const prefersZip = local.zip_preferred_chapters?.includes(resolvedChapter) ??
+            (zip.includes(resolvedChapter) && (local.prefer_zip || !directory.includes(resolvedChapter)));
+          if (prefersZip) {
+            resolvedDir = `zip:${aidParam}`;
+          } else if (directory.includes(resolvedChapter) && local.album_dir) {
+            resolvedDir = local.album_dir;
+          }
+        }
+
         // Case 2: Local ZIP (`dir=zip:<aid>`)
-        if (dirParam.startsWith('zip:')) {
-          const zipAid = dirParam.slice(4).trim();
+        if (resolvedDir.startsWith('zip:')) {
+          const zipAid = resolvedDir.slice(4).trim();
           const zipData = await api.listZipImages(zipAid, { signal: controller.signal });
           if (controller.signal.aborted) return;
 
@@ -681,8 +708,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           const storageKey = `local_zip:${zipAid}`;
           const unified = getUnifiedBookmark({ albumId: zipAid });
           const targetChap =
-            chapterParam && zipData.chapters[chapterParam]
-              ? chapterParam
+            resolvedChapter && zipData.chapters[resolvedChapter]
+              ? resolvedChapter
               : unified?.chapter && zipData.chapters[unified.chapter]
                 ? unified.chapter
                 : chapKeys[0];
@@ -694,22 +721,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           );
 
           const initialPg =
-            unified && (unified.chapter === targetChap || (!unified.chapter && chapKeys.length === 1))
+            unified && (unified.chapter === targetChap || (!unified.chapter && (hybridChapters.size || chapKeys.length) === 1))
               ? Math.min(Math.max(0, pageUrls.length - 1), Math.max(0, unified.curPg))
               : 0;
 
-          const chapters: ChapterDescriptor[] = chapKeys.map((ck, idx) => ({
+          const chapterList = hybridChapters.size
+            ? [...hybridChapters].sort((a, b) => Number(a) - Number(b)) : chapKeys;
+          const chapters: ChapterDescriptor[] = chapterList.map((ck, idx) => ({
             id: ck,
             sort: String(Number(ck) || idx + 1),
             label: `第 ${Number(ck) || idx + 1} 章`,
           }));
 
+          resolvedQuery.current = queryIdentity;
           setSession({
             kind: 'zip',
             storageKey,
             mirrorKeys: [zipAid],
             albumId: zipAid,
-            dirName: dirParam,
+            dirName: resolvedDir,
             bookTitle: zipData.album_title || `JM${zipAid}`,
             chapterTitle:
               chapters.length > 1
@@ -726,21 +756,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
         }
 
         // Case 3: Local Directory (`dir=<folderName>`)
-        if (dirParam) {
+        if (resolvedDir) {
           const explicitChapters = chaptersListParam
             ? chaptersListParam
                 .split(',')
                 .map((s) => s.trim())
                 .filter(Boolean)
             : [];
-          const storageKey = `local_${dirParam}`;
-          const bm = getUnifiedBookmark({ albumId: aidParam || null, dirName: dirParam });
-          const preferred = chapterParam || bm?.chapter || '';
+          const storageKey = `local_${resolvedDir}`;
+          const bm = getUnifiedBookmark({ albumId: aidParam || null, dirName: resolvedDir });
+          const preferred = resolvedChapter || bm?.chapter || '';
           const candidates = [...new Set([preferred, ...explicitChapters, '001'].filter(Boolean))];
           let targetChap = candidates[0] || '001';
           let files: string[] = [];
           for (const chapter of candidates) {
-            const result = await api.listDirImages(dirParam, chapter, { signal: controller.signal });
+            const result = await api.listDirImages(resolvedDir, chapter, { signal: controller.signal });
             if (controller.signal.aborted) return;
             if (result.images?.length) {
               targetChap = chapter;
@@ -752,10 +782,12 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
 
           const pageUrls = files.map(
             (f) =>
-              `/api/local/dir-image?name=${encodeURIComponent(dirParam)}&file=${encodeURIComponent(f)}`
+              `/api/local/dir-image?name=${encodeURIComponent(resolvedDir)}&file=${encodeURIComponent(f)}`
           );
-          const allChapIds = [...new Set([...explicitChapters, targetChap])]
-            .filter((chapter) => !candidates.slice(0, candidates.indexOf(targetChap)).includes(chapter));
+          const allChapIds = hybridChapters.size
+            ? [...hybridChapters].sort((a, b) => Number(a) - Number(b))
+            : [...new Set([...explicitChapters, targetChap])]
+                .filter((chapter) => !candidates.slice(0, candidates.indexOf(targetChap)).includes(chapter));
           const chapters: ChapterDescriptor[] = allChapIds.map((ck, idx) => ({
             id: ck,
             sort: String(Number(ck) || idx + 1),
@@ -767,17 +799,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               ? Math.min(Math.max(0, pageUrls.length - 1), Math.max(0, bm.curPg))
               : 0;
 
+          resolvedQuery.current = queryIdentity;
           setSession({
             kind: 'dir',
             storageKey,
             mirrorKeys: aidParam ? [`local_zip:${aidParam}`, aidParam] : [],
             albumId: aidParam || undefined,
-            dirName: dirParam,
-            bookTitle: dirParam,
+            dirName: resolvedDir,
+            bookTitle: resolvedDir,
             chapterTitle:
               chapters.length > 1
-                ? `${dirParam} · 第 ${Number(targetChap) || 1} 章`
-                : dirParam,
+                ? `${resolvedDir} · 第 ${Number(targetChap) || 1} 章`
+                : resolvedDir,
             currentChapterId: targetChap,
             chapters,
             pageUrls,
@@ -837,6 +870,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               ? Math.min(numPages - 1, Math.max(0, bm.curPg))
               : 0;
 
+          resolvedQuery.current = queryIdentity;
           setSession({
             kind: 'online',
             storageKey: titleParam,
@@ -879,7 +913,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
 
   // Persist reading bookmark & recent list synchronously whenever session or curPg changes
   useEffect(() => {
-    if (!session || deletedSessionRef.current === session || loading || totalPages <= 0) return;
+    if (!session || resolvedQuery.current !== queryIdentity || deletedSessionRef.current === session ||
+        loading || loadError || totalPages <= 0) return;
 
     const clampedPg = Math.min(totalPages - 1, Math.max(0, curPg));
     writeBookmark(
@@ -925,7 +960,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
       curPg: clampedPg,
       totalPg: totalPages,
     });
-  }, [session, loading, curPg, totalPages, standalone]);
+  }, [session, loading, loadError, queryIdentity, curPg, totalPages, standalone]);
 
   // Update document.title
   useEffect(() => {
@@ -1130,7 +1165,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
 
   // Continuous Scroll Mode: ImagePool + IntersectionObserver + ScrollMotion setup
   useEffect(() => {
-    if (!session || prefs.vmode !== 'scroll' || loading || totalPages <= 0) {
+    if (!session || prefs.vmode !== 'scroll' || loading || loadError || totalPages <= 0) {
       if (window.__readerScrollObs) {
         window.__readerScrollObs.disconnect();
         window.__readerScrollObs = null;
@@ -1308,7 +1343,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
       pool.destroy();
       imagePoolRef.current = null;
     };
-  }, [session, prefs.vmode, prefs.rot, loading, totalPages, markProgrammaticScroll]);
+  }, [session, prefs.vmode, prefs.rot, loading, loadError, totalPages, markProgrammaticScroll]);
 
   const exitReader = useCallback(() => {
     if (standalone) {
@@ -1447,6 +1482,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
 
       if (lower === 'm') {
         e.preventDefault();
+        if (target instanceof HTMLInputElement && target.type === 'range') target.blur();
         const order: ReaderViewMode[] = ['page', 'spread', 'scroll'];
         const nextMode = order[(order.indexOf(prefs.vmode) + 1) % order.length];
         updatePrefs({ vmode: nextMode });

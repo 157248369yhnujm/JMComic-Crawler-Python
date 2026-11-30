@@ -112,6 +112,10 @@ export function localReaderHref(
       (book.prefer_zip || !book.album_dir_effective)
   );
   const qs = new URLSearchParams();
+  if (book.album_id && book.has_zip && book.album_dir_effective) {
+    qs.set('hybrid', '1');
+    qs.set('aid', book.album_id);
+  }
   if (useZip) {
     qs.set('dir', `zip:${book.album_id}`);
   } else {

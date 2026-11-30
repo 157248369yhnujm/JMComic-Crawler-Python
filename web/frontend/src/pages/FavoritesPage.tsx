@@ -82,6 +82,10 @@ export const FavoritesPage: React.FC = () => {
       )
       .then((res) => {
         if (controller.signal.aborted) return;
+        if (page > 1 && !res.items?.length) {
+          updateUrl({ page: Math.min(page - 1, Math.max(1, res.page_count || 1)) });
+          return;
+        }
         setData(res);
         if (Array.isArray(res.folder_list)) setFolders(res.folder_list);
         for (const it of res.items || []) {

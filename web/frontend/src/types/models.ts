@@ -223,6 +223,8 @@ export interface LocalCheckResult {
   has_local: boolean;
   mode?: 'zip' | 'dir';
   directory_chapters?: string[];
+  zip_preferred_chapters?: string[];
+  prefer_zip?: boolean;
   album_dir?: string | null;
   album_id: string;
   chapters?: string[];

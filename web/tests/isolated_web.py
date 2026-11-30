@@ -14,6 +14,7 @@ WEB = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(WEB), str(WEB.parent / 'src')]
 
 from PIL import Image
+from flask import Response, request
 from werkzeug.serving import make_server
 
 import app as entry
@@ -25,8 +26,8 @@ from routes import api_cover, api_local
 from services import jm_client_manager
 
 
-def fixture_png():
-    with Image.new('RGB', (48, 64), 'orange') as image, BytesIO() as buf:
+def fixture_png(color='orange', size=(48, 64)):
+    with Image.new('RGB', size, color) as image, BytesIO() as buf:
         image.save(buf, 'PNG')
         return buf.getvalue()
 
@@ -149,13 +150,25 @@ def isolated_app():
         replace(entry, SETTINGS_FILE=str(settings), get_db=db_provider, os=app_os,
                 schedule_cache_sweep=Mock(), _prefetch_cdn_domain=Mock(), _auto_login=Mock())
         replace(config, SETTINGS_FILE=str(settings))
-        replace(api_local, LOCAL_COVER_CACHE_DIR=str(local_covers), ONLINE_IMG_CACHE_DIR=str(cache / 'online'))
-        replace(api_cover, COVER_CACHE_DIR=str(cache), _download_image=Mock(return_value=image))
+        replace(api_local, LOCAL_COVER_CACHE_DIR=str(local_covers), ONLINE_IMG_CACHE_DIR=str(cache / 'online'),
+                _album_meta_cache=api_local.OrderedDict(), _photo_detail_cache=api_local.OrderedDict(),
+                _zip_find_cache={})
+        replace(api_cover, COVER_CACHE_DIR=str(cache), _RESOLVE_DISK_DIR=str(cache / '_resolve'),
+                _resolve_cache=api_cover.OrderedDict(), _cover_exists_cache={},
+                schedule_cache_sweep=Mock(), _download_image=Mock(return_value=image))
         stack.enter_context(patch.object(JmOption, 'new_jm_client', return_value=upstream))
         stack.callback(jm_client_manager.invalidate, 'fixture_teardown')
         jm_client_manager.invalidate('fixture_setup')
         flask_app = entry.create_app()
         flask_app.config.update(TESTING=True)
+        edition_pages = {f'/static/art/coast-{index}.webp': fixture_png(color, (120, 80))
+                         for index, color in enumerate(('navy', 'teal', 'gold'), 1)}
+
+        @flask_app.before_request
+        def synthetic_edition_page():
+            if request.path in edition_pages:
+                return Response(edition_pages[request.path], mimetype='image/png')
+
         yield SimpleNamespace(app=flask_app, client=flask_app.test_client(), root=root, downloads=downloads,
                               library=library, upstream=upstream, image=image)
 
