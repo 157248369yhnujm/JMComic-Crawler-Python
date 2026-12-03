@@ -76,6 +76,23 @@ class NetworkStabilityTest(unittest.TestCase):
         client = object.__new__(JmApiClient)
         self.assertIs(client.raise_if_resp_should_retry(response, False), response)
 
+    def test_chapter_with_empty_images_switches_to_next_mirror(self):
+        domains = ['first.invalid', 'second.invalid']
+        with patch.object(JmApiClient, 'after_init'):
+            client = JmApiClient(Mock(), domains, retry_times=4, request_retry_budget=4)
+        path = '/chapter?id=42'
+        def reply(url, **kwargs):
+            return SimpleNamespace(status_code=200, content=b'{}', text='{"code":200,"data":"encoded"}',
+                                   request=SimpleNamespace(url=url, headers=kwargs['headers']))
+        client.postman.get.side_effect = reply
+        with patch('jmcomic.JmCryptoTool.decode_resp_data', side_effect=[
+            '{"name":"test","images":[]}', '{"name":"test","images":["001.webp"]}',
+        ]):
+            response = client.req_api(path)
+        self.assertEqual(response.http_code, 200)
+        self.assertEqual([call.args[0] for call in client.postman.get.call_args_list],
+                         [f'https://{domain}{path}' for domain in domains])
+
     def test_web_option_preserves_safe_yaml_paths_and_sets_network_budget(self):
         from pathlib import Path
         from option_builder import build_option

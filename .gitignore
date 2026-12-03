@@ -164,3 +164,15 @@ cython_debug/
 .idea/
 .agent
 gemini.md
+
+# JMComic Web UI
+web/user_settings.json
+web/user_settings.json.lock
+web/.settings-*.tmp
+web/cover_cache/
+web/data/*
+!web/data/.gitkeep
+web/templates/*.bak
+web/测试漫画/
+web/frontend/node_modules/
+

@@ -790,7 +790,9 @@ class JmApiAdaptTool:
                 (chapter.id, chapter.sort, chapter.name)
             )
         fields['episode_list'] = episode_list
-        for it in 'scramble_id', 'page_count', 'pub_date', 'update_date':
+        total_photos = str(data.get('total_photos', ''))
+        fields['page_count'] = int(total_photos) if total_photos.isascii() and total_photos.isdecimal() else 0
+        for it in 'scramble_id', 'pub_date', 'update_date':
             fields[it] = '0'
 
     @classmethod

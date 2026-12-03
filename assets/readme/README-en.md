@@ -57,6 +57,7 @@ In addition to downloading, other JM interfaces are also implemented on demand. 
 - Album/Chapter details
 - Personal favorites
 - Interface encryption and decryption (for the APP API)
+- Similar-album deduplication for batch downloads (optional; downloads only one best version when multiple versions/volumes of the same comic are detected)
 
 ## Installation Guide
 

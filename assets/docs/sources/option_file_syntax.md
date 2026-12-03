@@ -82,6 +82,7 @@ client:
 # 下载配置
 download:
   cache: true # 如果要下载的文件在磁盘上已存在，不用再下一遍了吧？默认为true
+  deduplicate: false # 批量下载时对相似标题的漫画智能去重（同一漫画的多版本/分卷仅择优下载1份），默认为false，详情见批量下载教程
   image:
     decode: true # JM的原图是混淆过的，要不要还原？默认为true
     suffix: .jpg # 把图片都转为.jpg格式，默认为null，表示不转换。

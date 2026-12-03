@@ -164,6 +164,26 @@ for aid, atitle, tag_list in page.iter_id_title_tag():  # 使用page的iter_id_t
 download_album(aid_list, option)
 ```
 
+### 批量下载相似漫画智能去重（可选）
+
+启用 `download.deduplicate: true` 后，批量下载会识别不同发布者上传的同作品版本。
+
+- 标题会统一繁简、全半角、空格和标点，同时保留上下卷、章节编号、番外等内容标记。
+- 对规范化后至少 12 个字符的标题，同一作者、相同分卷、仅有一个字符增删或替换的版本可以合并。作者信息可来自作品元数据或标题中的社团署名。
+- 同一版本优先保留中文翻译，再按上传和更新日期择优。无分卷编号的明确合集可以覆盖同作品分卷，数值区间只在能确认覆盖时合并。
+- Web 的「相似去重」也会核对本地书架。作者和版本相符、文件存在且没有部分下载标记时，已有版本可以避免重复入队。选择中文版本时仍可升级本地原版。
+- 被判定为重复、已跳过的漫画，会在日志中输出名称与跳过原因（日志主题 `batch.dedup`）。
+- 该功能为可选开关，默认关闭；关闭时批量下载行为与之前完全一致。仅对 album（本子）批量下载生效，不适用于 photo（章节）批量。
+
+```yaml
+download:
+  deduplicate: true
+```
+
+```python
+download_album(aid_list, option)  # 开启 deduplicate 后，重复版本会被自动跳过
+```
+
 ## 获取收藏夹
 
 可参考discussions: https://github.com/hect0x7/JMComic-Crawler-Python/discussions/235

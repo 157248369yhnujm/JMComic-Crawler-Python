@@ -153,14 +153,10 @@ class JmModuleConfig:
     ''')
 
     # 移动端API域名
-    DOMAIN_API_LIST = shuffled('''
-    www.cdnaspa.club
-    www.cdnaspa.vip
-    www.cdnplaystation6.cc
-    www.cdnplaystation6.vip
-    ''')
+    DOMAIN_API_LIST = ['www.cdngwc.net', 'www.cdngwc.club']
 
     DOMAIN_API_UPDATED_LIST = None
+    DOMAIN_API_RETRY_AT = 0.0
 
     # 获取最新移动端API域名的地址
     API_URL_DOMAIN_SERVER_LIST = shuffled('''
@@ -477,6 +473,7 @@ class JmModuleConfig:
         'dir_rule': {'rule': 'Bd_Pname', 'base_dir': None, 'normalize_zh': None},
         'download': {
             'cache': True,
+            'deduplicate': False,  # 批量下载时对相似标题的漫画智能去重（同一漫画多版本仅下载1份），默认为false
             'image': {'decode': True, 'suffix': None},
             'threading': {
                 'image': 30,

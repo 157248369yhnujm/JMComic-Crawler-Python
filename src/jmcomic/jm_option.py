@@ -270,6 +270,14 @@ class JmOption:
     def decide_download_cache(self, _image: JmImageDetail) -> bool:
         return self.download.cache
 
+    # noinspection PyMethodMayBeStatic
+    def decide_download_deduplicate(self) -> bool:
+        """
+        是否对批量下载的相似标题漫画（同一漫画多版本）智能去重，仅下载一份。
+        默认为 false。
+        """
+        return self.download.deduplicate
+
     def decide_download_image_decode(self, image: JmImageDetail) -> bool:
         # .gif file needn't be decoded
         if image.is_gif:
@@ -350,6 +358,8 @@ class JmOption:
             # 意图聚焦：建议配置中只展示相关的 zip 插件，剔除其他无关插件的干扰
             advice_plugins = {}
             for g, plist in plugins.items():
+                if not isinstance(plist, list):
+                    continue
                 zips = [p for p in plist if p.get('plugin') == 'zip']
                 if zips:
                     advice_plugins[g] = zips
@@ -452,12 +462,20 @@ class JmOption:
                       impl=None,
                       cache=None,
                       domain_retry_strategy=None,
+                      postman_factory=None,
                       **kwargs
                       ) -> Union[JmHtmlClient, JmApiClient]:
         """
         创建新的Client（客户端），不同Client之间的元数据不共享
         """
         from copy import deepcopy
+
+        # 清除固定时间戳缓存，确保新客户端使用当前时间生成 token，
+        # 避免长时间运行后时间戳过旧被服务端拒绝
+        try:
+            delattr(JmModuleConfig, '__cache_get_fix_ts_token_tokenparam__')
+        except AttributeError:
+            pass
 
         # 所有需要用到的 self.client 配置项如下
         postman_conf: dict = deepcopy(self.client.postman.src_dict)  # postman dsl 配置
@@ -503,19 +521,30 @@ class JmOption:
             meta_data.update(kwargs)
 
         # postman
-        postman = Postmans.create(data=postman_conf)
-
-        # client
+        # Resolve domains before allocating an optional session transport.
         clazz = JmModuleConfig.client_impl_class(impl)
         if clazz == AbstractJmClient or not issubclass(clazz, AbstractJmClient):
             raise NotImplementedError(clazz)
 
-        client: JmcomicClient = clazz(
-            postman=postman,
-            domain_list=decide_domain_list(),
-            retry_times=retry_times,
-            domain_retry_strategy=domain_retry_strategy,
-        )
+        domains = decide_domain_list()
+        postman = Postmans.create(data=postman_conf)
+        if postman_factory is not None:
+            postman = postman_factory(postman)
+
+        retry_budget = self.client.get('request_retry_budget')
+        retry_options = {'request_retry_budget': retry_budget} if retry_budget is not None else {}
+        try:
+            client: JmcomicClient = clazz(
+                postman=postman,
+                domain_list=domains,
+                retry_times=retry_times,
+                domain_retry_strategy=domain_retry_strategy,
+                **retry_options,
+            )
+        except BaseException:
+            if postman_factory is not None:
+                postman.close()
+            raise
 
         # enable cache
         CacheRegistry.enable_client_cache_on_condition(self, client, cache)
@@ -603,6 +632,13 @@ class JmOption:
         缓存：与同步版本 new_jm_client 相同，依据 client.cache 配置决定是否启用缓存
         （默认 None 即为不缓存），并通过 CacheRegistry.enable_client_cache_on_condition 下发配置。
         """
+        # 清除固定时间戳缓存，确保新客户端使用当前时间生成 token，
+        # 避免长时间运行后时间戳过旧被服务端拒绝
+        try:
+            delattr(JmModuleConfig, '__cache_get_fix_ts_token_tokenparam__')
+        except AttributeError:
+            pass
+
         async_impl = self.client.get('async_impl', 'async_api') or 'async_api'
         clazz = JmModuleConfig.async_client_impl_class(async_impl)
         client = clazz(self, **kwargs)

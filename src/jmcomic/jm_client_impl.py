@@ -1,6 +1,25 @@
+from email.utils import parsedate_to_datetime
 from threading import Lock
+from urllib.parse import urlsplit
+import time as _time
 
 from .jm_client_interface import *
+
+
+class _EmptyChapterImages(ResponseUnexpectedException):
+    """The API mirror returned chapter metadata without its page list."""
+
+
+def retry_after_seconds(value):
+    if not value:
+        return None
+    try:
+        return max(0, int(value))
+    except (ValueError, TypeError):
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp() - _time.time())
+        except (ValueError, TypeError, OverflowError):
+            return None
 
 
 # 抽象基类，实现了域名管理，发请求，重试机制，log，缓存等功能
@@ -16,6 +35,7 @@ class AbstractJmClient(
                  domain_list: List[str],
                  retry_times=0,
                  domain_retry_strategy=None,
+                 request_retry_budget=None,
                  ):
         """
         创建JM客户端
@@ -26,6 +46,7 @@ class AbstractJmClient(
         """
         super().__init__(postman)
         self.retry_times = retry_times
+        self.request_retry_budget = request_retry_budget
         self.domain_list = domain_list
         self.domain_retry_strategy = domain_retry_strategy
         self.CLIENT_CACHE = None
@@ -56,6 +77,8 @@ class AbstractJmClient(
                            domain_index=0,
                            retry_count=0,
                            is_image=False,
+                           retry_on_error=True,
+                           _deadline=None,
                            **kwargs,
                            ):
         """
@@ -72,58 +95,70 @@ class AbstractJmClient(
         :param is_image: 是否是图片请求
         :param kwargs: 请求方法的kwargs
         """
-        if self.domain_retry_strategy:
-            return self.domain_retry_strategy(self,
-                                              request,
-                                              url,
-                                              is_image,
-                                              **kwargs,
-                                              )
+        if retry_on_error and self.domain_retry_strategy:
+            return self.domain_retry_strategy(self, request, url, is_image, **kwargs)
 
+        budget = getattr(self, 'request_retry_budget', None)
+        if _deadline is None and budget is not None:
+            _deadline = _time.monotonic() + budget
+        if _deadline is not None and _deadline <= _time.monotonic():
+            raise TimeoutError('上游请求超过重试时限')
         if domain_index >= len(self.domain_list):
             return self.fallback(request, url, domain_index, retry_count, is_image, **kwargs)
 
-        url_backup = url
-
+        original_url = url
         if url.startswith('/'):
-            # path → url
             domain = self.domain_list[domain_index]
             url = self.of_api_url(url, domain)
-
             self.update_request_with_specify_domain(kwargs, domain, is_image)
-
             jm_log(self.log_topic(), self.decode(url))
         elif is_image:
-            # 图片url
             self.update_request_with_specify_domain(kwargs, None, is_image)
 
         if domain_index != 0 or retry_count != 0:
-            jm_log(f'req.retry',
-                   ', '.join([
-                       f'次数: [{retry_count}/{self.retry_times}]',
-                       f'域名: [{domain_index} of {self.domain_list}]',
-                       f'路径: [{url}]',
-                       f'参数: [{kwargs if "login" not in url else "#login_form#"}]'
-                   ])
-                   )
+            jm_log('req.retry', f'次数 [{retry_count}/{self.retry_times}], 域名序号 [{domain_index}]')
 
+        transport_kwargs = kwargs.copy()
+        if _deadline is not None:
+            remaining = _deadline - _time.monotonic()
+            timeout = transport_kwargs.get('timeout') or 10
+            transport_kwargs['timeout'] = max(.001, min(timeout, remaining))
+
+        response = None
+        rotate = False
         try:
-            resp = request(url, **kwargs)
-            # 在最后返回之前，还可以判断resp是否重试
-            resp = self.raise_if_resp_should_retry(resp, is_image)
-            return resp
-        except Exception as e:
-            if self.retry_times == 0:
-                raise e
+            response = request(url, **transport_kwargs)
+            if budget is not None and response.status_code in (429, 502, 503, 504):
+                rotate = response.status_code != 429 and original_url.startswith('/')
+                ExceptionTool.raises_resp(f'上游 HTTP {response.status_code}', response)
+            return self.raise_if_resp_should_retry(response, is_image)
+        except Exception as error:
+            if not retry_on_error or not self.retry_times:
+                raise
+            if isinstance(error, _EmptyChapterImages):
+                if not original_url.startswith('/') or domain_index + 1 >= len(self.domain_list):
+                    raise
+                rotate = True
+            if budget is None:
+                self.before_retry(error, kwargs, retry_count, url)
+            else:
+                jm_log('req.error', f'{type(error).__name__}，域名序号 [{domain_index}]')
+            if response is not None and response.status_code == 429 and _deadline is not None:
+                delay = retry_after_seconds(response.headers.get('Retry-After'))
+                delay = .5 if delay is None else delay
+                if _time.monotonic() + delay >= _deadline:
+                    raise
+                _time.sleep(delay)
 
-            self.before_retry(e, kwargs, retry_count, url)
-
-        if retry_count < self.retry_times:
-            return self.request_with_retry(request, url_backup, domain_index, retry_count + 1, is_image, **kwargs)
+        if rotate and domain_index + 1 < len(self.domain_list):
+            domain_index, retry_count = domain_index + 1, 0
+        elif retry_count < self.retry_times:
+            retry_count += 1
         else:
-            return self.request_with_retry(request, url_backup, domain_index + 1, 0, is_image, **kwargs)
+            domain_index, retry_count = domain_index + 1, 0
+        return self.request_with_retry(request, original_url, domain_index, retry_count, is_image,
+                                       _deadline=_deadline, **kwargs)
 
-    # noinspection PyMethodMayBeStatic
     def raise_if_resp_should_retry(self, resp, is_image):
         """
         依然是回调，在最后返回之前，还可以判断resp是否重试
@@ -241,33 +276,32 @@ class JmHtmlClient(AbstractJmClient):
     API_SEARCH = '/search/photos'
     API_CATEGORY = '/albums'
 
-    def add_favorite_album(self,
-                           album_id,
-                           folder_id='0',
-                           ):
-        data = {
-            'album_id': album_id,
-            'fid': folder_id,
-        }
+    def is_album_favorited(self, album_id):
+        from re import escape, search
 
-        resp = self.get_jm_html(
-            '/ajax/favorite_album',
-            data=data,
-        )
+        aid = JmcomicText.parse_to_jm_id(album_id)
+        response = self.get_jm_html(f'/album/{aid}')
+        html = JmcomicText.parse_jm_base64_html(response.text)
+        button = search(rf"""<a\b[^>]*\bid=["']album_favorite_{escape(aid)}["'][^>]*>""", html)
+        classes = search(r"""\bclass=["']([^"']*)["']""", button.group()) if button else None
+        if classes is None:
+            raise ValueError('网页缺少收藏状态')
+        return 'btn-primary' in classes[1].split()
 
-        res = resp.json()
+    def _write_favorite(self, endpoint, data):
+        response = self.post(endpoint, retry_on_error=False, data=data)
+        payload = response.json()
+        if payload.get('status') != 1:
+            message = parse_unicode_escape_text(payload.get('msg') or '收藏操作失败')
+            message = PatternTool.match_or_default(message, JmcomicText.pattern_ajax_favorite_msg, message)
+            self.raise_request_error(response, message)
+        return response
 
-        if res['status'] != 1:
-            msg = parse_unicode_escape_text(res['msg'])
-            error_msg = PatternTool.match_or_default(msg, JmcomicText.pattern_ajax_favorite_msg, msg)
-            # 此圖片已經在您最喜愛的清單！
+    def add_favorite_album(self, album_id, folder_id='0'):
+        return self._write_favorite('/ajax/favorite_album', {'album_id': str(album_id), 'fid': str(folder_id)})
 
-            self.raise_request_error(
-                resp,
-                error_msg
-            )
-
-        return resp
+    def delete_favorite_album(self, album_id, folder_id='0'):
+        return self._write_favorite('/ajax/delete_favorite_album', {'album_id': str(album_id)})
 
     def get_album_detail(self, album_id) -> JmAlbumDetail:
         return self.fetch_detail_entity(album_id, 'album')
@@ -728,10 +762,14 @@ class JmApiClient(AbstractJmClient):
             })
         )
 
-        if not resp.encoded_data or resp.res_data.get('name') is None:
+        if not resp.encoded_data:
             ExceptionTool.raise_missing(resp, jmid)
-
-        return JmApiAdaptTool.parse_entity(resp.res_data, clazz)
+        data = resp.res_data
+        if not data:
+            ExceptionTool.raise_missing(resp, jmid)
+        if not isinstance(data, dict) or not data.get('name'):
+            ExceptionTool.raises_resp('详情响应缺少必需字段', resp)
+        return JmApiAdaptTool.parse_entity(data, clazz)
 
     def fetch_scramble_id(self, photo_id):
         """
@@ -854,23 +892,34 @@ class JmApiClient(AbstractJmClient):
 
         return JmPageTool.parse_api_to_favorite_page(resp.model_data)
 
-    def add_favorite_album(self,
-                           album_id,
-                           folder_id='0',
-                           ):
-        """
-        移动端没有提供folder_id参数
-        """
-        resp = self.req_api(
-            '/favorite',
-            data={
-                'aid': album_id,
-            },
-        )
+    def is_album_favorited(self, album_id):
+        response = self.req_api(self.append_params_to_url(self.API_ALBUM, {
+            'id': JmcomicText.parse_to_jm_id(album_id),
+        }))
+        payload = response.res_data
+        value = payload.get('is_favorite') if isinstance(payload, dict) else None
+        if not isinstance(value, (bool, int)) or value not in (0, 1):
+            raise ValueError('移动端响应缺少收藏状态')
+        return bool(value)
 
-        self.require_resp_status_ok(resp)
+    def set_album_favorited(self, album_id, favorite):
+        # The API toggles the current state. A timed-out POST may already have taken effect.
+        response = self.req_api(self.API_FAVORITE, get=False, retry_on_error=False,
+                                data={'aid': JmcomicText.parse_to_jm_id(album_id)})
+        self.require_resp_status_ok(response)
+        if response.model_data.type != ('add' if favorite else 'remove'):
+            raise ValueError('上游收藏结果与请求不一致')
+        return response
 
-        return resp
+    def add_favorite_album(self, album_id, folder_id='0'):
+        if not self.is_album_favorited(album_id):
+            return self.set_album_favorited(album_id, True)
+        return None
+
+    def delete_favorite_album(self, album_id, folder_id='0'):
+        if self.is_album_favorited(album_id):
+            return self.set_album_favorited(album_id, False)
+        return None
 
     # noinspection PyMethodMayBeStatic
     def require_resp_status_ok(self, resp: JmApiResp):
@@ -969,7 +1018,7 @@ class JmApiClient(AbstractJmClient):
             # /chapter_view_template 这个接口不是返回json数据，不做检查
             return resp
 
-        text = resp.text
+        text = resp.text.lstrip(' \n\t\r\ufeff')
         for char in text:
             if char not in (' ', '\n', '\t'):
                 # 找到第一个有效字符
@@ -977,6 +1026,13 @@ class JmApiClient(AbstractJmClient):
                     char == '{',
                     f'请求不是json格式，强制重试！响应文本: [{JmcomicText.limit_text(text, 200)}]'
                 )
+                if urlsplit(url).path.rstrip('/') == self.API_CHAPTER:
+                    tokenparam = resp.request.headers.get('tokenparam', '')
+                    chapter = JmApiResp(resp, tokenparam.split(',', 1)[0])
+                    if chapter.is_success and chapter.encoded_data:
+                        data = chapter.res_data
+                        if isinstance(data, dict) and data.get('name') and not data.get('images'):
+                            ExceptionTool.raises_resp('上游章节缺少图片列表', resp, _EmptyChapterImages)
                 return resp
 
         ExceptionTool.raises_resp(f'响应无数据！request_url=[{url}]', resp)
@@ -994,7 +1050,11 @@ class JmApiClient(AbstractJmClient):
     client_update_domain_lock = Lock()
 
     def req_api_domain_server(self, url):
-        resp = self.postman.get(url)
+        budget = self.request_retry_budget
+        options = {'timeout': min(4, budget)} if budget is not None else {}
+        resp = self.postman.get(url, **options)
+        if resp.status_code != 200:
+            ExceptionTool.raises_resp('域名目录暂时无法获取', resp)
         text: str = resp.text
         # 去掉开头非ascii字符
         while text and not text[0].isascii():
@@ -1017,37 +1077,25 @@ class JmApiClient(AbstractJmClient):
     def fetch_latest_api_domain_for_module(self):
         if JmModuleConfig.DOMAIN_API_UPDATED_LIST is not None:
             return JmModuleConfig.DOMAIN_API_UPDATED_LIST
-
         with self.client_update_domain_lock:
-            # double check
             if JmModuleConfig.DOMAIN_API_UPDATED_LIST is not None:
                 return JmModuleConfig.DOMAIN_API_UPDATED_LIST
+            if _time.monotonic() < JmModuleConfig.DOMAIN_API_RETRY_AT:
+                return []
 
-            # 遍历多个域名服务器
             for url in JmModuleConfig.API_URL_DOMAIN_SERVER_LIST:
                 try:
-                    # 获取域名列表
-                    new_server_list = self.req_api_domain_server(url)
-                    if new_server_list is None:
-                        continue
-                    old_server_list = JmModuleConfig.DOMAIN_API_LIST
-                    jm_log('api.update_domain.success',
-                           f'获取到最新的API域名，替换jmcomic内置域名：(new){new_server_list} ---→ (old){old_server_list}'
-                           )
-                    JmModuleConfig.DOMAIN_API_UPDATED_LIST = new_server_list
-                    return new_server_list
-                except Exception as e:
-                    jm_log('api.update_domain.error',
-                           f'通过[{url}]自动更新API域名失败，尝试下一个地址。'
-                           f'可通过代码[JmModuleConfig.FLAG_API_CLIENT_AUTO_UPDATE_DOMAIN=False]关闭自动更新API域名. 异常： {e}'
-                           )
-                    continue
+                    domains = self.req_api_domain_server(url)
+                    if domains:
+                        JmModuleConfig.DOMAIN_API_UPDATED_LIST = domains
+                        jm_log('api.update_domain.success', f'已更新 API 域名列表 ({len(domains)} 个)')
+                        return domains
+                except Exception as error:
+                    jm_log('api.update_domain.error', f'API 域名目录请求失败: {type(error).__name__}')
 
-            # 走到这里，说明没有获取到域名更新
-            # 为了本方法不被重复执行，把新域名字段修改为空列表
-            # 空列表相当于一个done标识
-            JmModuleConfig.DOMAIN_API_UPDATED_LIST = []
-            return JmModuleConfig.DOMAIN_API_UPDATED_LIST
+            # Keep a temporary failure distinct from a successful discovery.
+            JmModuleConfig.DOMAIN_API_RETRY_AT = _time.monotonic() + 60
+            return []
 
     client_init_cookies_lock = Lock()
 
@@ -1121,7 +1169,6 @@ class PhotoConcurrentFetcherProxy(JmcomicClient):
 
         self.executors = executors
         self.future_dict: Dict[str, PhotoConcurrentFetcherProxy.FutureWrapper] = {}
-        from threading import Lock
         self.lock = Lock()
 
     def route_notimpl_method_to_internal_client(self, client):
