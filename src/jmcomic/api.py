@@ -1,8 +1,48 @@
 import asyncio
 
+from .jm_deduplicate import SimilarAlbum, SimilarAlbumDeduplicator
 from .jm_downloader import *
 
 __DOWNLOAD_API_RET = Tuple[JmAlbumDetail, JmDownloader]
+
+
+def _deduplicate_similar_albums(jm_ids: Set[str], option) -> Tuple[Set[str], List]:
+    """
+    批量下载相似漫画去重：
+    预取所有 album 详情，按标准化核心标题分组，组内择优仅保留一份。
+
+    :param jm_ids: 待下载的 album_id 集合
+    :param option: 下载选项
+    :return: (过滤后的待下载 jm_id 集合, 被判定为重复跳过的 SkipInfo 列表)
+
+    单个 album 详情获取失败时不判定、不跳过，降级为原有逻辑。
+    详情预取为并行执行，避免批量较大时串行等待过久。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    client = option.build_jm_client()
+
+    def fetch_one(jm_id) -> Optional[SimilarAlbum]:
+        try:
+            return SimilarAlbum.from_album(client.get_album_detail(jm_id))
+        except Exception as e:
+            jm_log('batch.dedup', f'相似去重: 获取 [{jm_id}] 详情失败，不参与去重判定: [{e}]', e)
+            return None
+
+    with ThreadPoolExecutor(max_workers=min(8, len(jm_ids))) as pool:
+        albums = [r for r in pool.map(fetch_one, jm_ids) if r is not None]
+
+    skipped_infos = SimilarAlbumDeduplicator.dedup(albums)
+    skipped_ids = {info.album_id for info in skipped_infos}
+
+    for info in skipped_infos:
+        jm_log('batch.dedup', f'相似去重: 跳过 [{info.album_id}] [{info.name}], 原因: {info.reason}')
+
+    if skipped_infos:
+        jm_log('batch.dedup',
+               f'相似去重: 共判定重复 [{len(skipped_infos)}] 本，仅下载剩余 [{len(jm_ids) - len(skipped_ids)}] 本')
+
+    return set(jm_ids) - skipped_ids, skipped_infos
 
 
 def download_batch(download_api,
@@ -31,11 +71,17 @@ def download_batch(download_api,
     def callback(*ret):
         result.add(ret)
 
+    jm_ids = set(
+        JmcomicText.parse_to_jm_id(jmid)
+        for jmid in jm_id_iter
+    )
+
+    # 相似漫画智能去重（可选开关，默认关闭；仅对 album 批量生效）
+    if option.decide_download_deduplicate() and download_api is download_album:
+        jm_ids, _ = _deduplicate_similar_albums(jm_ids, option)
+
     multi_thread_launcher(
-        iter_objs=set(
-            JmcomicText.parse_to_jm_id(jmid)
-            for jmid in jm_id_iter
-        ),
+        iter_objs=jm_ids,
         apply_each_obj_func=lambda aid: download_api(aid,
                                                      option,
                                                      downloader,
@@ -230,6 +276,11 @@ async def download_batch_async(download_api,
         option = JmModuleConfig.option_class().default()
 
     jm_ids = list(dict.fromkeys(JmcomicText.parse_to_jm_id(jmid) for jmid in jm_id_iter))
+
+    # 相似漫画智能去重（可选开关，默认关闭；仅对 album 批量生效）
+    if option.decide_download_deduplicate() and download_api is download_album_async:
+        filtered_ids, _ = _deduplicate_similar_albums(set(jm_ids), option)
+        jm_ids = [jm_id for jm_id in jm_ids if jm_id in filtered_ids]
 
     results = await asyncio.gather(
         *(download_api(jmid, option, downloader, **kwargs) for jmid in jm_ids),
