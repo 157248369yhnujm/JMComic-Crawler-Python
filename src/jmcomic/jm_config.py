@@ -1,14 +1,48 @@
 from __future__ import annotations
 
 import logging
-from common import time_stamp, field_cache, ProxyBuilder
+
+from .common import time_stamp, field_cache, ProxyBuilder, str_to_list
+from .jm_task_context import JM_TASK_CONTEXT, JTC
 
 jm_logger = logging.getLogger('jmcomic')
 
 
+class JmLogFormatter(logging.Formatter):
+    """Format the stable correlation fields from a JM task context."""
+
+    @staticmethod
+    def _task_context_prefix(context) -> str:
+        if not isinstance(context, dict):
+            return ''
+
+        fields = []
+        task_id = context.get('task_id')
+        if task_id is None:
+            # 没有 task_id 时，默认不打印 task_context，保持日志简洁
+            return ''
+        fields.append(f'task_id={task_id}')
+
+        # 内置字段
+        download_type = context.get('download_type')
+        jm_id = context.get('jm_id')
+        if download_type is not None and jm_id is not None:
+            fields.append(f'{download_type}={jm_id}')
+        elif download_type is not None:
+            fields.append(f'download_type={download_type}')
+        elif jm_id is not None:
+            fields.append(f'jm_id={jm_id}')
+
+        return f'[{"; ".join(fields)}] ' if fields else ''
+
+    def format(self, record):
+        # noinspection PyTypeChecker
+        record.jm_task_context_prefix = self._task_context_prefix(getattr(record, JM_TASK_CONTEXT.name, None))
+        return super().format(record)
+
+
 def shuffled(lines):
     from random import shuffle
-    from common import str_to_list
     ls = str_to_list(lines)
     shuffle(ls)
     return ls
@@ -19,7 +53,7 @@ def setup_default_jm_logger():
     if not jm_logger.handlers:
         import sys
         handler = logging.StreamHandler(sys.stdout)
-        formatter = logging.Formatter('[%(asctime)s] [%(threadName)s]:【%(topic)s】%(message)s', datefmt='%Y-%m-%d %H:%M:%S')
+        formatter = JmLogFormatter(JmModuleConfig.VAR_LOG_FMT, datefmt='%Y-%m-%d %H:%M:%S')
         handler.setFormatter(formatter)
         jm_logger.addHandler(handler)
         jm_logger.setLevel(logging.INFO)
@@ -30,7 +64,10 @@ def default_jm_logging(topic: str, msg, e: BaseException | None = None):
     if isinstance(msg, BaseException):
         e = msg
         msg = str(msg)
-    extra = {'topic': topic}
+    extra = {
+        'topic': topic,
+        JM_TASK_CONTEXT.name: JTC.get_context(),
+    }
     if e is not None:
         jm_logger.error(msg, extra=extra, exc_info=e)
     else:
@@ -47,6 +84,10 @@ class JmMagicConstants:
     # 下面这两个目前只在网页上看到，app上没有
     ORDER_BY_SCORE = 'tr'
     ORDER_BY_COMMENT = 'md'
+
+    # 收藏夹列表的排序参数（ff = favorite folder）
+    ORDER_FF_FAVORITE_TIME = 'mr'  # 收藏时间
+    ORDER_FF_UPDATE_TIME = 'mp'  # 更新时间
 
     ORDER_MONTH_RANKING = 'mv_m'
     ORDER_WEEK_RANKING = 'mv_w'
@@ -103,7 +144,7 @@ class JmMagicConstants:
     APP_TOKEN_SECRET_2 = '18comicAPPContent'
     APP_DATA_SECRET = '185Hcomic3PAPP7R'
     API_DOMAIN_SERVER_SECRET = 'diosfjckwpqpdfjkvnqQjsik'
-    APP_VERSION = '2.0.26'
+    APP_VERSION = '2.1.14'
 
 
 # 模块级别共用配置
@@ -144,16 +185,23 @@ class JmModuleConfig:
 
     # 移动端图片域名
     DOMAIN_IMAGE_LIST = shuffled('''
+    cdn-msp.jmdanjonproxy.vip
+    cdn-msp2.jmdanjonproxy.vip
+    cdn-msp.jmdanjonproxy.xyz
+    cdn-msp12.jmdanjonproxy.xyz
+    cdn-msp.jmapiproxy3.cc
+    cdn-msp2.jmapiproxy3.cc
     cdn-msp.jmapiproxy1.cc
     cdn-msp.jmapiproxy2.cc
-    cdn-msp2.jmapiproxy2.cc
-    cdn-msp3.jmapiproxy2.cc
-    cdn-msp.jmapinodeudzn.net
-    cdn-msp3.jmapinodeudzn.net
     ''')
 
     # 移动端API域名
-    DOMAIN_API_LIST = ['www.cdngwc.net', 'www.cdngwc.club']
+    DOMAIN_API_LIST = shuffled('''
+    www.cdnbtd.cc
+    www.cdnutc.cc
+    www.cdngwc.net
+    www.cdngwc.club
+    ''')
 
     DOMAIN_API_UPDATED_LIST = None
     DOMAIN_API_RETRY_AT = 0.0
@@ -201,15 +249,12 @@ class JmModuleConfig:
     }
 
     # 网页端域名配置
-    # 无需配置，默认为None，需要的时候会发起请求获得
-    # 使用优先级:
-    # 1. DOMAIN_HTML_LIST
-    # 2. [DOMAIN_HTML]
-    DOMAIN_HTML = None
+    # 仅供用户覆盖；为空时由各客户端发现域名，查询结果不回写全局配置。
     DOMAIN_HTML_LIST = None
 
     # 模块级别的可重写类配置
     CLASS_DOWNLOADER = None
+    CLASS_ASYNC_DOWNLOADER = None
     CLASS_OPTION = None
     CLASS_ALBUM = None
     CLASS_PHOTO = None
@@ -255,6 +300,8 @@ class JmModuleConfig:
     # 当发生 oserror: [Errno 36] File name too long 时，
     # 把文件名限制在指定个字符以内
     VAR_FILE_NAME_LENGTH_LIMIT = 100
+    # 日志格式
+    VAR_LOG_FMT = '[%(asctime)s] [%(threadName)s]:%(jm_task_context_prefix)s【%(topic)s】%(message)s'  # 默认不打印
 
     @classmethod
     def downloader_class(cls):
@@ -263,6 +310,14 @@ class JmModuleConfig:
 
         from .jm_downloader import JmDownloader
         return JmDownloader
+
+    @classmethod
+    def async_downloader_class(cls):
+        if cls.CLASS_ASYNC_DOWNLOADER is not None:
+            return cls.CLASS_ASYNC_DOWNLOADER
+
+        from .jm_async_downloader import JmAsyncDownloader
+        return JmAsyncDownloader
 
     @classmethod
     def option_class(cls):
@@ -320,12 +375,9 @@ class JmModuleConfig:
         return clazz
 
     @classmethod
-    @field_cache("DOMAIN_HTML")
     def get_html_domain(cls, postman=None):
         """
-        由于禁漫的域名经常变化，调用此方法可以获取一个当前可用的最新的域名 domain，
-        并且设置把 domain 设置为禁漫模块的默认域名。
-        这样一来，配置文件也不用配置域名了，一切都在运行时动态获取。
+        访问永久网域，获取一个当前可用的域名，不缓存、不修改全局域名配置。
         """
         from .jm_toolkit import JmcomicText
         return JmcomicText.parse_to_jm_domain(cls.get_html_url(postman))
@@ -338,15 +390,25 @@ class JmModuleConfig:
         """
         postman = postman or cls.new_postman(session=True)
 
-        url = postman.with_redirect_catching().get(cls.JM_REDIRECT_URL)
+        url = cls.JM_REDIRECT_URL
+        while True:
+            resp = postman.get(url, allow_redirects=False)
+            if resp.status_code == 301:
+                url = resp.headers['Location']
+                continue
+            if resp.status_code == 302:
+                url = resp.headers['Location']
+                break
+            from .jm_toolkit import ExceptionTool
+            ExceptionTool.raises_resp(f'请求失败，访问禁漫永久网域获取可用网址，HTTP状态码为: {resp.status_code}', resp)
+
         cls.jm_log('module.html_url', f'获取禁漫网页URL: [{cls.JM_REDIRECT_URL}] → [{url}]')
         return url
 
     @classmethod
-    @field_cache("DOMAIN_HTML_LIST")
     def get_html_domain_all(cls, postman=None):
         """
-        访问禁漫发布页，得到所有的禁漫网页域名
+        访问禁漫发布页，得到所有的禁漫网页域名，不缓存、不修改全局域名配置。
 
         :returns: ['18comic.vip', ..., 'jm365.xyz/ZNPJam'], 最后一个是【APP軟件下載】
         """
@@ -364,39 +426,20 @@ class JmModuleConfig:
         return domain_list
 
     @classmethod
-    def get_html_domain_all_via_github(cls,
-                                       postman=None,
-                                       template='https://jmcmomic.github.io/go/{}.html',
-                                       index_range=(300, 309)
-                                       ):
+    def register_image_domain(cls, img_host: str | None) -> str | None:
         """
-        通过禁漫官方的github号的repo获取最新的禁漫域名
-        https://github.com/jmcmomic/jmcmomic.github.io
+        将最新图床域名（如 /setting 返回的 img_host）去重前置加入 DOMAIN_IMAGE_LIST。
         """
-        postman = postman or cls.new_postman(headers={
-            'authority': 'github.com',
-            'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 '
-                          'Safari/537.36'
-        })
-        domain_set = set()
-
-        def fetch_domain(url):
-            resp = postman.get(url, allow_redirects=False)
-            text = resp.text
-            from .jm_toolkit import JmcomicText
-            for domain in JmcomicText.analyse_jm_pub_html(text):
-                if domain.startswith('jm365'):
-                    continue
-                domain_set.add(domain)
-
-        from common import multi_thread_launcher
-
-        multi_thread_launcher(
-            iter_objs=[template.format(i) for i in range(*index_range)],
-            apply_each_obj_func=fetch_domain,
-        )
-
-        return domain_set
+        if not img_host or not isinstance(img_host, str):
+            return None
+        from .jm_toolkit import JmcomicText
+        domain = JmcomicText.parse_to_jm_domain(img_host)
+        if not domain:
+            return None
+        if not cls.DOMAIN_IMAGE_LIST or cls.DOMAIN_IMAGE_LIST[0] != domain:
+            cls.DOMAIN_IMAGE_LIST = [domain] + [d for d in cls.DOMAIN_IMAGE_LIST if d != domain]
+            cls.jm_log('api.setting.img_host', f'收录最新图床域名至首位: [{domain}]')
+        return domain
 
     @classmethod
     def new_html_headers(cls, domain='18comic.vip'):
@@ -453,7 +496,7 @@ class JmModuleConfig:
         kwargs.setdefault('headers', JmModuleConfig.new_html_headers())
         kwargs.setdefault('proxies', JmModuleConfig.DEFAULT_PROXIES)
 
-        from common import Postmans
+        from .common import Postmans
 
         if session:
             return Postmans.new_session(**kwargs)
@@ -464,19 +507,25 @@ class JmModuleConfig:
     # 一般情况下，建议使用option配置文件来定制配置
     # 而如果只想修改几个简单常用的配置，也可以下方的DEFAULT_XXX属性
     JM_OPTION_VER = '2.1'
-    DEFAULT_CLIENT_IMPL = 'api'  # 默认Client实现类型为网页端
+    DEFAULT_CLIENT_IMPL = 'api'  # 默认Client实现类型为移动端
     DEFAULT_CLIENT_CACHE = None  # 默认关闭Client缓存。缓存的配置详见 CacheRegistry
     DEFAULT_PROXIES = ProxyBuilder.system_proxy()  # 默认使用系统代理
 
     DEFAULT_OPTION_DICT: dict = {
         'log': None,
-        'dir_rule': {'rule': 'Bd_Pname', 'base_dir': None, 'normalize_zh': None},
+        'auth': {
+            'username': None,
+            'password': None,
+            'cookies': None,
+            'user_id': None,
+        },
+        'dir_rule': {'rule': 'Bd / Pname', 'base_dir': None, 'normalize_zh': None},
         'download': {
             'cache': True,
             'deduplicate': False,  # 批量下载时对相似标题的漫画智能去重（同一漫画多版本仅下载1份），默认为false
             'image': {'decode': True, 'suffix': None},
             'threading': {
-                'image': 30,
+                'image': 20,
                 'photo': None,
             },
         },
@@ -492,13 +541,15 @@ class JmModuleConfig:
                 }
             },
             'impl': None,
-            'async_impl': 'async_api',  # 异步客户端实现类型
+            'async_impl': None,  # 异步客户端实现类型，默认跟随 impl
             'retry_times': 5,
         },
         'plugins': {
             # 如果插件抛出参数校验异常，只log。（全局配置，可以被插件的局部配置覆盖）
             # 可选值：ignore（忽略），log（打印日志），raise（抛异常）。
             'valid': 'log',
+            # 插件依赖处理策略。可选值：failed-fast（快速失败），auto-install（自动安装），ignore-only-log（只记录日志不报错）。
+            'dependencies_strategy': 'failed-fast',
         },
     }
 
@@ -578,8 +629,8 @@ jm_log = JmModuleConfig.jm_log
 disable_jm_log = JmModuleConfig.disable_jm_log
 
 
-class PrettyFormatter(logging.Formatter):
-    """带 ANSI 颜色的日志格式化器，按 topic 前缀分配颜色"""
+class PrettyFormatter(JmLogFormatter):
+    """带 ANSI 颜色的日志格式化器，按 topic 前缀分配颜色。"""
 
     TOPIC_COLORS = {
         'album': '\033[1;36m',  # 青色加粗 — 本子级别
@@ -594,7 +645,10 @@ class PrettyFormatter(logging.Formatter):
     RESET = '\033[0m'
 
     def __init__(self):
-        super().__init__(fmt='[%(asctime)s] %(message)s', datefmt='%H:%M:%S')
+        super().__init__(
+            fmt='[%(asctime)s] %(jm_task_context_prefix)s%(message)s',
+            datefmt='%H:%M:%S',
+        )
 
     def format(self, record):
         topic = getattr(record, 'topic', '')
@@ -603,7 +657,6 @@ class PrettyFormatter(logging.Formatter):
         elif record.levelno >= logging.WARNING:
             color = self.WARN_COLOR
         else:
-            # 按 topic 前缀匹配颜色
             color = next(
                 (c for prefix, c in self.TOPIC_COLORS.items()
                  if topic.startswith(prefix)),

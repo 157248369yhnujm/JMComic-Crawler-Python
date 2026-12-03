@@ -2,15 +2,16 @@
 # 被依赖方 <--- 使用方
 # config <--- entity <--- toolkit <--- client <--- option <--- downloader
 
-__version__ = '2.7.1'
+__version__ = '2.7.13'
 
 from .api import *
-from .jm_plugin import *
-from .jm_feature import *
-from .jm_async_client import AsyncJmApiClient
+from .jm_async_client import AbstractAsyncJmClient, AsyncJmHtmlClient, AsyncJmApiClient
 from .jm_async_downloader import JmAsyncDownloader
-from .jm_client_interface import AsyncJmcomicClient
-from .api import download_album_async, download_photo_async, download_batch_async
+from .jm_exception import DownloadCancelledException
+from .jm_feature import *
+from .jm_plugin import *
+from .jm_runtime import *
+from .jm_task_context import *
 
 # 下面进行注册组件（客户端、插件）
 gb = dict(filter(lambda pair: isinstance(pair[1], type), globals().items()))

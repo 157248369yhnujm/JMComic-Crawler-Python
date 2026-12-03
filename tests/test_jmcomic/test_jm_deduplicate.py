@@ -232,5 +232,45 @@ class TestPublisherEditions(unittest.TestCase):
             self.assertEqual(D.dedup([new_album('1','海风'+a), new_album('2','海风'+b)]), [])
 
 
+
+class TestBatchCallbackCompatibility(unittest.IsolatedAsyncioTestCase):
+    async def test_sync_and_async_callbacks_receive_only_retained_editions(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+        editions = {
+            aid: SimpleNamespace(id=aid, name=name, tags=tags)
+            for aid, name, tags in [('10', 'Fixture Album', []), ('20', 'Fixture Album', ['中文']),
+                                    ('30', 'Other Fixture', [])]
+        }
+
+        for is_async in (False, True):
+            with self.subTest(is_async=is_async):
+                option = JmOption.default()
+                option.download.deduplicate = True
+                source = Mock()
+                source.get_album_detail.side_effect = editions.__getitem__
+                callback = Mock()
+
+                def downloader(_option):
+                    instance = MagicMock()
+                    instance.__enter__.return_value = instance
+                    instance.__aenter__.return_value = instance
+                    detail = Mock()
+                    def download(aid):
+                        detail.id = aid
+                        return detail
+                    instance.download_album = AsyncMock(side_effect=download) if is_async else download
+                    instance.manifest_dict = {detail: DownloadManifest()}
+                    return instance
+
+                args = (['30', '10', '20'], option, downloader, callback)
+                with patch.object(option, 'build_jm_client', return_value=source):
+                    result = await download_album_async(*args) if is_async else download_album(*args)
+                self.assertEqual(result.failed, {})
+                self.assertEqual([entry.detail.id for entry in result], ['30', '20'])
+                self.assertCountEqual([call.args for call in callback.call_args_list], list(result))
+
+
 if __name__ == '__main__':
     unittest.main()
