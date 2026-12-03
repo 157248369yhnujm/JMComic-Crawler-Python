@@ -33,14 +33,14 @@ if [ ! -w "$VENV" ] || [ ! -w "$SCRIPT_DIR/web" ]; then
 fi
 
 # ── 依赖（一键自检，缺失时批量安装）──
-if ! $PY -c "import jmcomic, flask, curl_cffi, waitress" 2>/dev/null; then
+export PYTHONPATH="$SCRIPT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
+if ! "$PY" -c "import jmcomic, flask, curl_cffi, waitress, requests, zhconv, PIL, Crypto, yaml" 2>/dev/null; then
     echo "[初始化] 安装依赖（首次可能需一两分钟）..."
-    $PIP install -q \
+    "$PIP" install -q \
         flask \
         waitress \
-        jmcomic \
         curl-cffi \
-        commonx \
+        zhconv \
         Pillow \
         pycryptodome \
         PyYAML \
@@ -68,7 +68,7 @@ LAN_IPS="$(get_lan_ips | head -3 | tr '\n' ' ')"
 # 从 config 取端口（默认 5000）
 PORT=5000
 if [ -f "$SCRIPT_DIR/web/config.py" ]; then
-    PORT=$($PY -c "import sys; sys.path.insert(0,'$SCRIPT_DIR/web'); from config import SERVER_PORT; print(SERVER_PORT)" 2>/dev/null || echo 5000)
+    PORT=$("$PY" -c "import sys; sys.path.insert(0,'$SCRIPT_DIR/web'); from config import SERVER_PORT; print(SERVER_PORT)" 2>/dev/null || echo 5000)
 fi
 
 echo

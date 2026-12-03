@@ -66,11 +66,8 @@ class FavoriteStabilityTest(TestCase):
                                           data={'album_id': '123'})
 
     def test_toggle_timeout_makes_only_one_transport_attempt(self):
-        client = object.__new__(JmApiClient)
-        client.domain_retry_strategy = None
-        client.domain_list = ['first.invalid', 'second.invalid']
-        client.retry_times = 5
-        client.postman = Mock()
+        with patch.object(JmApiClient, 'after_init'):
+            client = JmApiClient(Mock(), ['first.invalid', 'second.invalid'], retry_times=5)
         client.postman.post.side_effect = TimeoutError('uncertain write')
         with self.assertRaises(TimeoutError):
             client.post('/favorite', retry_on_error=False, data={'aid': '123'})

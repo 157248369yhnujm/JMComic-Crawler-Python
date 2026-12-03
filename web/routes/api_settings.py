@@ -125,7 +125,7 @@ def test_proxy():
 
         jm_ok = False
         from jmcomic import JmCryptoTool, JmModuleConfig
-        from common import time_stamp
+        from jmcomic.common import time_stamp
 
         domains = list(JmModuleConfig.DOMAIN_API_UPDATED_LIST or JmModuleConfig.DOMAIN_API_LIST)
         if JmModuleConfig.FLAG_USE_FIX_TIMESTAMP:

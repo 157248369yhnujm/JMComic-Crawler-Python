@@ -94,7 +94,7 @@ class LoginStabilityTest(TestCase):
 
 
     def test_auth_transport_reuses_the_login_connection_and_cookie_metadata(self):
-        from common import CurlCffiPostman
+        from jmcomic.common import CurlCffiPostman
 
         with patch('services.auth_session.Session') as factory:
             postman = AuthSessionPostman(CurlCffiPostman({'timeout': 5}))
@@ -112,7 +112,7 @@ class LoginStabilityTest(TestCase):
             session.close.assert_called_once()
 
     def test_logout_retires_connection_after_the_active_request(self):
-        from common import CurlCffiPostman
+        from jmcomic.common import CurlCffiPostman
 
         entered = Event()
         release = Event()
@@ -138,7 +138,7 @@ class LoginStabilityTest(TestCase):
                 postman.get('https://primary.invalid/favorite')
 
     def test_authenticated_api_selects_the_mirror_that_accepted_the_login(self):
-        from common import CurlCffiPostman
+        from jmcomic.common import CurlCffiPostman
 
         with patch('services.auth_session.Session'):
             postman = AuthSessionPostman(CurlCffiPostman({}))

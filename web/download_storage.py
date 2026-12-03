@@ -197,7 +197,7 @@ def _prepare_exports(stage, root, pages, title, prefix, settings):
 
 def prepare_download(stage, root, album, settings, library, task_type, photo_id=None):
     """Validate staged pages and prepare a durable publication manifest."""
-    from common import fix_windir_name
+    from jmcomic.common import fix_windir_name
 
     pages = sorted(_image_files(stage / 'images'), key=lambda page: image_sort_key(page.name))
     if not pages:

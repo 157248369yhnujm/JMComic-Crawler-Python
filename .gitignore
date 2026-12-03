@@ -1,5 +1,6 @@
 # this repo
 /assets/download/
+/docs/superpowers/**
 
 
 # Byte-compiled / optimized / DLL files
@@ -176,3 +177,4 @@ web/templates/*.bak
 web/测试漫画/
 web/frontend/node_modules/
 
+AGENTS.md

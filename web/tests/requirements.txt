@@ -2,3 +2,4 @@ Flask>=3.1,<4
 waitress>=3,<4
 playwright==1.58.0
 zhconv>=1.4.3,<2
+img2pdf

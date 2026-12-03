@@ -3,15 +3,15 @@
 from threading import Lock
 from urllib.parse import urlsplit
 
-from common import PostmanProxy
+from jmcomic.common import Postman
 from curl_cffi.requests import Session
 
 
-class AuthSessionPostman(PostmanProxy):
+class AuthSessionPostman(Postman):
     """Retain the connection used for login across Waitress worker threads."""
 
     def __init__(self, postman):
-        super().__init__(postman)
+        super().__init__(postman.get_meta_data())
         self._session = Session(use_thread_local_curl=False)
         self._request_lock = Lock()
         self._state_lock = Lock()
