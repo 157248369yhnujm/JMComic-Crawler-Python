@@ -55,6 +55,7 @@ import {
 import { ReaderImagePool } from './imagePool';
 import { pickRandomReadableWork } from './randomNext';
 import { createScrollMotion, type ScrollMotionController } from './scrollPhysics';
+import { formatReaderShortcut, getReaderShortcut, readerShortcutGroups, type ReaderShortcutAction } from './shortcuts';
 
 declare global {
   interface Window {
@@ -73,6 +74,42 @@ const HUD_BOTTOM_HOTZONE_PX = 96;
 const HUD_SCROLL_HIDE_DELTA_PX = 48;
 const CURSOR_HIDE_DELAY_MS = 2000;
 
+const VIEW_MODES: ReaderViewMode[] = ['page', 'spread', 'scroll'];
+const VIEW_MODE_LABELS: Record<ReaderViewMode, string> = {
+  page: '单页精读模式',
+  spread: '双页画册模式',
+  scroll: '连续卷轴模式',
+};
+const FIT_MODES: { id: ReaderFitMode; label: string; key: string }[] = [
+  { id: 'contain', label: '适合', key: '4' },
+  { id: 'width', label: '适宽', key: '5' },
+  { id: 'height', label: '适高', key: '6' },
+  { id: 'full', label: '1:1', key: '7' },
+];
+const CANVAS_OPTIONS: { id: ReaderCanvasMode; label: string; color: string }[] = [
+  { id: 'auto', label: '随主题', color: '' },
+  { id: 'oled', label: '纯黑 OLED', color: '#000000' },
+  { id: 'ink', label: '墨夜画廊', color: '#0a0a0b' },
+  { id: 'warm', label: '暖炭乌木', color: '#191816' },
+  { id: 'paper', label: '和纸原色', color: '#f2efe9' },
+];
+const NAVIGATION_DIRECTIONS = {
+  left: -1,
+  right: 1,
+  back: -1,
+  forward: 1,
+  scrollBack: -1,
+  scrollForward: 1,
+  backSpace: -1,
+  forwardSpace: 1,
+} as const satisfies Partial<Record<ReaderShortcutAction, 1 | -1>>;
+
+type ReaderNavigationAction = keyof typeof NAVIGATION_DIRECTIONS;
+
+function isReaderNavigationAction(action: ReaderShortcutAction): action is ReaderNavigationAction {
+  return action in NAVIGATION_DIRECTIONS;
+}
+
 interface GlobalReaderPrefs {
   vmode: ReaderViewMode;
   fit: ReaderFitMode;
@@ -80,7 +117,7 @@ interface GlobalReaderPrefs {
   readingWidth: number;
   direction: ReaderDirection;
   coverOffset: boolean;
-  seamlessScroll: boolean;
+  showScrollPageGaps: boolean;
   autoHideHud: boolean;
 }
 
@@ -99,9 +136,10 @@ function loadGlobalReaderPrefs(): GlobalReaderPrefs {
     const readingWidth = normalizeReadingWidth(parsed.readingWidth ?? 100);
     const direction: ReaderDirection = parsed.direction === 'rtl' ? 'rtl' : 'ltr';
     const coverOffset = parsed.coverOffset !== undefined ? Boolean(parsed.coverOffset) : true;
-    const seamlessScroll = Boolean(parsed.seamlessScroll);
+    // The old seamlessScroll default was saved even without an explicit choice.
+    const showScrollPageGaps = parsed.showScrollPageGaps === true;
     const autoHideHud = parsed.autoHideHud !== undefined ? Boolean(parsed.autoHideHud) : true;
-    return { vmode, fit, rot, readingWidth, direction, coverOffset, seamlessScroll, autoHideHud };
+    return { vmode, fit, rot, readingWidth, direction, coverOffset, showScrollPageGaps, autoHideHud };
   } catch {
     return {
       vmode: 'page',
@@ -110,7 +148,7 @@ function loadGlobalReaderPrefs(): GlobalReaderPrefs {
       readingWidth: 100,
       direction: 'ltr',
       coverOffset: true,
-      seamlessScroll: false,
+      showScrollPageGaps: false,
       autoHideHud: true,
     };
   }
@@ -1077,7 +1115,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
       if (Number.isFinite(val)) {
         jumpToPage(val - 1);
       }
-      el.blur();
     };
     el.addEventListener('change', handleNativeChange);
     return () => el.removeEventListener('change', handleNativeChange);
@@ -1422,228 +1459,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     }
   }, [session, randomBusy, standalone]);
 
-  // Keyboard shortcuts
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' && (target as HTMLInputElement).type !== 'range' ||
-          target.tagName === 'SELECT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
-      ) {
-        if (e.key === 'Escape') {
-          target.blur();
-        }
-        return;
-      }
-
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        if (chaptersOpen) {
-          setChaptersOpen(false);
-          return;
-        }
-        if (settingsOpen) {
-          setSettingsOpen(false);
-          return;
-        }
-        if (moreSheetOpen) {
-          setMoreSheetOpen(false);
-          return;
-        }
-        exitReader();
-        return;
-      }
-
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-
-      const key = e.key;
-      const lower = key.toLowerCase();
-
-      if (lower === 'c') {
-        e.preventDefault();
-        setChaptersOpen((v) => !v);
-        setSettingsOpen(false);
-        return;
-      }
-
-      if (lower === 'h' || key === '?') {
-        e.preventDefault();
-        if (key === '?') {
-          setHudVisible(true);
-          setSettingsOpen((v) => !v);
-        } else {
-          toggleHudVisible();
-        }
-        return;
-      }
-
-      if (lower === 'm') {
-        e.preventDefault();
-        if (target instanceof HTMLInputElement && target.type === 'range') target.blur();
-        const order: ReaderViewMode[] = ['page', 'spread', 'scroll'];
-        const nextMode = order[(order.indexOf(prefs.vmode) + 1) % order.length];
-        updatePrefs({ vmode: nextMode });
-        const labels: Record<ReaderViewMode, string> = {
-          page: '单页精读模式',
-          spread: '双页画册模式',
-          scroll: '连续卷轴模式',
-        };
-        showToast(labels[nextMode], 'info', 1600);
-        return;
-      }
-
-      if (lower === 'd') {
-        e.preventDefault();
-        const nextDir: ReaderDirection = prefs.direction === 'ltr' ? 'rtl' : 'ltr';
-        updatePrefs({ direction: nextDir });
-        showToast(nextDir === 'rtl' ? '日漫右翻 (右 → 左)' : '标准左翻 (左 → 右)', 'info', 1600);
-        return;
-      }
-
-      if (lower === 'o' && prefs.vmode === 'spread') {
-        e.preventDefault();
-        const nextOffset = !prefs.coverOffset;
-        updatePrefs({ coverOffset: nextOffset });
-        showToast(nextOffset ? '已开启封面单置' : '已关闭封面单置', 'info', 1600);
-        return;
-      }
-
-      if (lower === 'f') {
-        e.preventDefault();
-        if (prefs.vmode === 'scroll') {
-          setReadingWidthSmooth(100);
-          showToast('卷轴宽度已重置为 100%', 'info', 1400);
-        } else {
-          const fits: ReaderFitMode[] = ['contain', 'width', 'height', 'full'];
-          const nextFit = fits[(fits.indexOf(prefs.fit) + 1) % fits.length];
-          updatePrefs({ fit: nextFit });
-          setZoom(1);
-        }
-        return;
-      }
-
-      if (key === '-' || key === '_') {
-        e.preventDefault();
-        if (prefs.vmode === 'scroll') {
-          setReadingWidthSmooth(prefs.readingWidth - 10);
-        } else {
-          setZoom((z) => Math.max(0.75, Number((z - 0.25).toFixed(2))));
-        }
-        return;
-      }
-
-      if (key === '=' || key === '+') {
-        e.preventDefault();
-        if (prefs.vmode === 'scroll') {
-          setReadingWidthSmooth(prefs.readingWidth + 10);
-        } else {
-          setZoom((z) => Math.min(3.5, Number((z + 0.25).toFixed(2))));
-        }
-        return;
-      }
-
-      if (key === '0') {
-        e.preventDefault();
-        if (prefs.vmode === 'scroll') {
-          setReadingWidthSmooth(100);
-        } else {
-          setZoom(1);
-        }
-        return;
-      }
-
-      if (lower === 'r') {
-        e.preventDefault();
-        const nextRot = (((prefs.rot + 90) % 360) as ReaderRotation);
-        updatePrefs({ rot: nextRot });
-        return;
-      }
-
-      if (lower === 'g' && prefs.vmode === 'scroll') {
-        e.preventDefault();
-        updatePrefs({ seamlessScroll: !prefs.seamlessScroll });
-        return;
-      }
-
-      // Navigation keys
-      if (prefs.vmode === 'scroll') {
-        const sideways = prefs.rot === 90 || prefs.rot === 270;
-        const invertSign = prefs.rot === 180 || prefs.rot === 90 ? -1 : 1;
-        const forward = (!sideways && ['ArrowDown', 's', 'j', 'PageDown'].includes(key.length === 1 ? lower : key)) ||
-          (sideways && key === 'ArrowRight');
-        const backward = (!sideways && ['ArrowUp', 'w', 'k', 'PageUp'].includes(key.length === 1 ? lower : key)) ||
-          (sideways && key === 'ArrowLeft');
-        if (forward || backward || key === ' ') {
-          e.preventDefault();
-          if (e.repeat) return;
-          const sign = forward || (key === ' ' && !e.shiftKey) ? 1 : -1;
-          scrollKeyRef.current = e.code || e.key;
-          scrollMotionRef.current?.press((sign * invertSign) as 1 | -1);
-          return;
-        }
-      } else {
-        // Single or Spread mode
-        const isRtl = prefs.direction === 'rtl';
-        if (key === 'ArrowRight') {
-          e.preventDefault();
-          if (isRtl) stepBackward();
-          else stepForward();
-          return;
-        }
-        if (key === 'ArrowLeft') {
-          e.preventDefault();
-          if (isRtl) stepForward();
-          else stepBackward();
-          return;
-        }
-        if (key === 'ArrowDown' || key === 'PageDown' || lower === 'j' || (key === ' ' && !e.shiftKey)) {
-          e.preventDefault();
-          stepForward();
-          return;
-        }
-        if (key === 'ArrowUp' || key === 'PageUp' || lower === 'k' || (key === ' ' && e.shiftKey)) {
-          e.preventDefault();
-          stepBackward();
-          return;
-        }
-      }
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (scrollKeyRef.current !== (e.code || e.key)) return;
-      scrollKeyRef.current = null;
-      scrollMotionRef.current?.release();
-    };
-
-    const onBlur = () => {
-      scrollKeyRef.current = null;
-      scrollMotionRef.current?.stop();
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', onBlur);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', onBlur);
-    };
-  }, [
-    chaptersOpen,
-    settingsOpen,
-    moreSheetOpen,
-    exitReader,
-    prefs,
-    updatePrefs,
-    setReadingWidthSmooth,
-    stepForward,
-    stepBackward,
-    toggleHudVisible,
-  ]);
-
   // Wheel turning in paged mode and zoom controls.
   const lastWheelTurnRef = useRef<number>(0);
   const handleViewportWheel = useCallback(
@@ -1808,7 +1623,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     }
   };
 
-  const handleDownloadChapter = async () => {
+  const handleDownloadChapter = useCallback(async () => {
     if (!session || session.kind !== 'online') return;
     try {
       await api.startPhotoDownload(session.currentChapterId);
@@ -1817,9 +1632,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     } catch (err) {
       showToast(err instanceof Error ? err.message : '加入下载失败', 'error');
     }
-  };
+  }, [session]);
 
-  const handleDeleteLocalBook = async () => {
+  const handleDeleteLocalBook = useCallback(async () => {
     if (!session || deleting || (session.kind !== 'zip' && session.kind !== 'dir')) return;
     if (!window.confirm(`确定要从磁盘永久删除《${session.bookTitle}》吗？`)) return;
     setDeleting(true);
@@ -1839,9 +1654,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     } finally {
       setDeleting(false);
     }
-  };
+  }, [session, deleting, standalone]);
 
-  const toggleHairline = () => {
+  const toggleHairline = useCallback(() => {
     const next = !showHairline;
     setShowHairline(next);
     try {
@@ -1849,15 +1664,251 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
     } catch {
       // ignore
     }
-  };
+  }, [showHairline]);
 
-  const toggleFullscreen = () => {
+  const toggleFullscreen = useCallback(() => {
     if (!document.fullscreenElement) {
       void document.documentElement.requestFullscreen?.().catch(() => {});
     } else {
       void document.exitFullscreen?.().catch(() => {});
     }
-  };
+  }, []);
+
+  const openWorkDetail = useCallback(() => {
+    if (session?.albumId && !standalone) {
+      navigate(`#album/${encodeURIComponent(session.albumId)}`);
+    }
+  }, [session?.albumId, standalone]);
+
+  const toggleChapters = useCallback(() => {
+    if (!session?.chapters.length) return;
+    setChaptersOpen((open) => !open);
+    setSettingsOpen(false);
+    setMoreSheetOpen(false);
+  }, [session?.chapters.length]);
+
+  const toggleSettings = useCallback(() => {
+    setHudVisible(true);
+    setSettingsOpen((open) => !open);
+    setChaptersOpen(false);
+    setMoreSheetOpen(false);
+  }, []);
+
+  const focusPanel = useCallback((panel: HTMLElement | null) => {
+    panel?.focus({ preventScroll: true });
+  }, []);
+
+  const toggleMore = useCallback(() => {
+    if (!session) return;
+    setMoreSheetOpen((open) => !open);
+    setChaptersOpen(false);
+    setSettingsOpen(false);
+  }, [session]);
+
+  const changeFit = useCallback((fit: ReaderFitMode) => {
+    if (prefs.vmode === 'scroll') return;
+    updatePrefs({ fit });
+    setZoom(1);
+  }, [prefs.vmode, updatePrefs]);
+
+  const rotate = useCallback((degrees: 90 | 270) => {
+    updatePrefs({ rot: ((prefs.rot + degrees) % 360) as ReaderRotation });
+  }, [prefs.rot, updatePrefs]);
+
+  const toggleZoom = useCallback(() => {
+    if (prefs.vmode !== 'scroll') setZoom((current) => current > 1.1 ? 1 : 2);
+  }, [prefs.vmode]);
+
+  useEffect(() => {
+    const scrollMode = prefs.vmode === 'scroll';
+    const sideways = prefs.rot === 90 || prefs.rot === 270;
+    const inverted = prefs.rot === 90 || prefs.rot === 180;
+
+    const changeMode = (mode: ReaderViewMode) => {
+      if (document.activeElement instanceof HTMLInputElement && document.activeElement.type === 'range') {
+        document.activeElement.blur();
+      }
+      updatePrefs({ vmode: mode });
+      showToast(VIEW_MODE_LABELS[mode], 'info', 1600);
+    };
+    const selectChapter = (offset: -1 | 1) => {
+      if (activeChapterIdx < 0) return;
+      const chapter = session?.chapters[activeChapterIdx + offset];
+      if (chapter) switchChapter(chapter.id);
+    };
+    const retry = () => {
+      if (loadError) {
+        setReloadSeq((n) => n + 1);
+        return;
+      }
+      const stage = scrollMode
+        ? vpRef.current?.querySelector(`.spage[data-pg="${curPgRef.current}"]`)
+        : vpRef.current;
+      stage?.querySelectorAll<HTMLButtonElement>('.reader-retry').forEach((button) => button.click());
+    };
+    const pan = (left: number, top: number) => {
+      if (!scrollMode && !settingsOpen && !chaptersOpen && !moreSheetOpen) {
+        vpRef.current?.scrollBy({ left, top, behavior: 'instant' });
+      }
+    };
+
+    const commands: Record<Exclude<ReaderShortcutAction, ReaderNavigationAction>, () => void> = {
+      previousPage: stepBackward,
+      nextPage: stepForward,
+      firstPage: () => jumpToPage(0),
+      lastPage: () => jumpToPage(totalPages - 1),
+      progress: () => {
+        if (!progressRef.current || progressRef.current.disabled) return;
+        cancelAutoHide();
+        setHudVisible(true);
+        progressRef.current.focus();
+      },
+      previousChapter: () => selectChapter(-1),
+      nextChapter: () => selectChapter(1),
+      chapters: toggleChapters,
+      cycleMode: () => changeMode(VIEW_MODES[(VIEW_MODES.indexOf(prefs.vmode) + 1) % VIEW_MODES.length]),
+      single: () => changeMode('page'),
+      spread: () => changeMode('spread'),
+      scroll: () => changeMode('scroll'),
+      direction: () => {
+        const direction = prefs.direction === 'ltr' ? 'rtl' : 'ltr';
+        updatePrefs({ direction });
+        showToast(direction === 'rtl' ? '日漫右翻 (右 → 左)' : '标准左翻 (左 → 右)', 'info', 1600);
+      },
+      cover: () => {
+        if (prefs.vmode !== 'spread') return;
+        updatePrefs({ coverOffset: !prefs.coverOffset });
+        showToast(prefs.coverOffset ? '已关闭封面单置' : '已开启封面单置', 'info', 1600);
+      },
+      seamless: () => {
+        if (scrollMode) updatePrefs({ showScrollPageGaps: !prefs.showScrollPageGaps });
+      },
+      cycleFit: () => {
+        if (scrollMode) {
+          setReadingWidthSmooth(100);
+          showToast('卷轴宽度已重置为 100%', 'info', 1400);
+        } else {
+          const index = FIT_MODES.findIndex(({ id }) => id === prefs.fit);
+          changeFit(FIT_MODES[(index + 1) % FIT_MODES.length].id);
+        }
+      },
+      fitContain: () => changeFit('contain'),
+      fitWidth: () => changeFit('width'),
+      fitHeight: () => changeFit('height'),
+      fitFull: () => changeFit('full'),
+      zoomOut: () => {
+        if (scrollMode) setReadingWidthSmooth(prefs.readingWidth - 10);
+        else setZoom((current) => Math.max(0.75, Number((current - 0.25).toFixed(2))));
+      },
+      zoomIn: () => {
+        if (scrollMode) setReadingWidthSmooth(prefs.readingWidth + 10);
+        else setZoom((current) => Math.min(3.5, Number((current + 0.25).toFixed(2))));
+      },
+      resetZoom: () => {
+        if (scrollMode) setReadingWidthSmooth(100);
+        else setZoom(1);
+      },
+      toggleZoom,
+      panUp: () => pan(0, -80),
+      panDown: () => pan(0, 80),
+      panLeft: () => pan(-80, 0),
+      panRight: () => pan(80, 0),
+      rotateLeft: () => rotate(270),
+      rotateRight: () => rotate(90),
+      settings: toggleSettings,
+      hud: toggleHudVisible,
+      autoHide: () => updatePrefs({ autoHideHud: !prefs.autoHideHud }),
+      hairline: toggleHairline,
+      canvas: () => {
+        const index = CANVAS_OPTIONS.findIndex(({ id }) => id === theme.canvasMode);
+        setReaderCanvasMode(CANVAS_OPTIONS[(index + 1) % CANVAS_OPTIONS.length].id);
+      },
+      fullscreen: toggleFullscreen,
+      more: toggleMore,
+      download: handleDownloadChapter,
+      random: () => {
+        if (session && session.kind !== 'edition') void handleRandomNext();
+      },
+      detail: openWorkDetail,
+      retry,
+      delete: handleDeleteLocalBook,
+      exit: () => {
+        if (chaptersOpen) setChaptersOpen(false);
+        else if (settingsOpen) setSettingsOpen(false);
+        else if (moreSheetOpen) setMoreSheetOpen(false);
+        else if (document.fullscreenElement) toggleFullscreen();
+        else exitReader();
+      },
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+      const action = getReaderShortcut(event);
+      if (!action) return;
+
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const range = target instanceof HTMLInputElement && target.type === 'range';
+      const nativeNavigation = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']
+        .includes(event.key) && !event.shiftKey;
+      if (range && nativeNavigation) return;
+      if (target?.isContentEditable || target?.matches('input:not([type="range"]), select, textarea') ||
+          (range && action === 'exit')) {
+        if (action === 'exit') target.blur();
+        return;
+      }
+      if (event.key === ' ' && target?.closest('button:focus-visible, a:focus-visible')) return;
+      if (target?.id === 'settings-popover' && (nativeNavigation || event.key === ' ')) return;
+
+      if (isReaderNavigationAction(action)) {
+        const direction = NAVIGATION_DIRECTIONS[action];
+        const horizontalKey = action === 'left' || action === 'right';
+        const space = action === 'forwardSpace' || action === 'backSpace';
+        if (scrollMode) {
+          if (!space && sideways !== horizontalKey) return;
+          event.preventDefault();
+          if (event.repeat) return;
+          scrollKeyRef.current = event.code || event.key;
+          scrollMotionRef.current?.press(inverted ? (direction === 1 ? -1 : 1) : direction);
+        } else if (action !== 'scrollBack' && action !== 'scrollForward') {
+          event.preventDefault();
+          if ((direction === 1) !== (horizontalKey && prefs.direction === 'rtl')) stepForward();
+          else stepBackward();
+        }
+        return;
+      }
+
+      event.preventDefault();
+      if (!event.repeat || action.startsWith('pan') || action === 'zoomIn' || action === 'zoomOut') {
+        commands[action]();
+      }
+    };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (scrollKeyRef.current !== (event.code || event.key)) return;
+      scrollKeyRef.current = null;
+      scrollMotionRef.current?.release();
+    };
+    const onBlur = () => {
+      scrollKeyRef.current = null;
+      scrollMotionRef.current?.stop();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [
+    prefs, session, activeChapterIdx, totalPages, loadError, theme.canvasMode,
+    chaptersOpen, settingsOpen, moreSheetOpen, exitReader, switchChapter, jumpToPage,
+    stepForward, stepBackward, updatePrefs, setReadingWidthSmooth, changeFit, rotate,
+    toggleZoom, toggleChapters, toggleSettings, toggleMore, toggleHudVisible, toggleHairline,
+    toggleFullscreen, cancelAutoHide, handleDownloadChapter, handleRandomNext, openWorkDetail,
+    handleDeleteLocalBook,
+  ]);
 
   const handlePageMeasured = useCallback((pgIdx: number, w: number, h: number) => {
     setPageDims((prev) =>
@@ -1980,10 +2031,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               type="button"
               id="btn-chap"
               className={`reader-icon-btn ${chaptersOpen ? 'active' : ''}`}
-              onClick={() => {
-                setChaptersOpen((v) => !v);
-                setSettingsOpen(false);
-              }}
+              onClick={toggleChapters}
               title="章节目录 (C)"
               aria-label="章节目录"
             >
@@ -2020,7 +2068,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               id="btn-dl"
               className="reader-icon-btn accent"
               onClick={handleDownloadChapter}
-              title="下载当前章节"
+              title="下载当前章节 (L)"
               aria-label="下载当前章节"
             >
               <Download size={17} />
@@ -2034,7 +2082,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               className="reader-icon-btn desktop-only"
               disabled={randomBusy}
               onClick={handleRandomNext}
-              title="手气不错 · 随机下一本"
+              title="随机下一本 (N)"
               aria-label="随机下一本"
             >
               <Shuffle size={17} className={randomBusy ? 'spin-slow' : ''} />
@@ -2046,8 +2094,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               type="button"
               id="btn-detail"
               className="reader-icon-btn desktop-only"
-              onClick={() => navigate(`#album/${encodeURIComponent(session.albumId!)}`)}
-              title="查看作品典藏页"
+              onClick={openWorkDetail}
+              title="查看作品典藏页 (T)"
               aria-label="查看作品典藏页"
             >
               <ExternalLink size={17} />
@@ -2058,7 +2106,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             type="button"
             className="reader-icon-btn desktop-only"
             onClick={toggleFullscreen}
-            title="切换全屏"
+            title="切换全屏 (V)"
             aria-label="切换全屏"
           >
             <Maximize2 size={16} />
@@ -2068,10 +2116,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             type="button"
             id="btn-rsettings"
             className={`reader-icon-btn ${settingsOpen ? 'active' : ''}`}
-            onClick={() => {
-              setSettingsOpen((v) => !v);
-              setChaptersOpen(false);
-            }}
+            onClick={toggleSettings}
             title="画布与阅读设定 (?)"
             aria-label="画布与阅读设定"
           >
@@ -2085,7 +2130,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               className="reader-icon-btn danger desktop-only"
               disabled={deleting}
               onClick={handleDeleteLocalBook}
-              title="删除本地藏书"
+              title="删除本地藏书 (Shift+Delete)"
               aria-label="删除本地藏书"
             >
               <Trash2 size={17} />
@@ -2096,8 +2141,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             type="button"
             id="btn-more"
             className="reader-icon-btn mobile-only"
-            onClick={() => setMoreSheetOpen(true)}
-            title="更多操作"
+            onClick={toggleMore}
+            title="更多操作 (U)"
             aria-label="更多操作"
           >
             <MoreHorizontal size={18} />
@@ -2110,21 +2155,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
         <div
           id="settings-popover"
           className="reader-popover"
+          ref={focusPanel}
+          tabIndex={0}
           role="dialog"
           aria-label="阅读外观与快捷键"
         >
           <div className="reader-pop-section">
             <div className="reader-pop-heading">画布底色 · CANVAS</div>
             <div className="reader-swatch-grid">
-              {(
-                [
-                  { id: 'auto', label: '随主题', color: '' },
-                  { id: 'oled', label: '纯黑 OLED', color: '#000000' },
-                  { id: 'ink', label: '墨夜画廊', color: '#0a0a0b' },
-                  { id: 'warm', label: '暖炭乌木', color: '#191816' },
-                  { id: 'paper', label: '和纸原色', color: '#f2efe9' },
-                ] as Array<{ id: ReaderCanvasMode; label: string; color: string }>
-              ).map((sw) => {
+              {CANVAS_OPTIONS.map((sw) => {
                 const selected = theme.canvasMode === sw.id;
                 return (
                   <button
@@ -2184,9 +2223,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
                 <span>条漫紧凑无缝拼接 (G)</span>
                 <button
                   type="button"
-                  className={`folio-switch ${prefs.seamlessScroll ? 'on' : ''}`}
-                  aria-pressed={prefs.seamlessScroll}
-                  onClick={() => updatePrefs({ seamlessScroll: !prefs.seamlessScroll })}
+                  className={`folio-switch ${prefs.showScrollPageGaps ? '' : 'on'}`}
+                  aria-pressed={!prefs.showScrollPageGaps}
+                  onClick={() => updatePrefs({ showScrollPageGaps: !prefs.showScrollPageGaps })}
                 >
                   <i />
                 </button>
@@ -2200,6 +2239,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
                 id="toggle-autohide-btn"
                 className={`folio-switch ${prefs.autoHideHud ? 'on' : ''}`}
                 aria-pressed={prefs.autoHideHud}
+                aria-label="阅读时自动隐藏工具栏"
+                aria-keyshortcuts="A"
                 onClick={() => updatePrefs({ autoHideHud: !prefs.autoHideHud })}
               >
                 <i />
@@ -2213,6 +2254,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
                 id="toggle-hairline-btn"
                 className={`folio-switch ${showHairline ? 'on' : ''}`}
                 aria-pressed={showHairline}
+                aria-label="显示底部进度细线"
+                aria-keyshortcuts="I"
                 onClick={toggleHairline}
               >
                 <i />
@@ -2220,21 +2263,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             </div>
           </div>
 
-          <div className="reader-pop-section desktop-only">
-            <div className="reader-pop-heading">键盘手势 · SHORTCUTS</div>
-            <div className="reader-kbd-list">
-              <div><span className="kbd-keys"><kbd>←</kbd><kbd>→</kbd></span><span>翻页 / 横向卷轴</span></div>
-              <div><span className="kbd-keys"><kbd>↑</kbd><kbd>↓</kbd><kbd>J</kbd><kbd>K</kbd></span><span>阻尼惯性滚动 / 翻页</span></div>
-              <div><span className="kbd-keys"><kbd>M</kbd></span><span>切换 单页 · 双页画册 · 卷轴</span></div>
-              <div><span className="kbd-keys"><kbd>D</kbd></span><span>切换 左翻 / 日漫右翻</span></div>
-              <div><span className="kbd-keys"><kbd>O</kbd></span><span>双页模式：封面单置偏移</span></div>
-              <div><span className="kbd-keys"><kbd>-</kbd><kbd>+</kbd><kbd>0</kbd></span><span>缩放 / 调宽 / 重置 100%</span></div>
-              <div><span className="kbd-keys"><kbd>F</kbd></span><span>切换适屏比例 / 重置宽度</span></div>
-              <div><span className="kbd-keys"><kbd>R</kbd></span><span>顺时针旋转 90°</span></div>
-              <div><span className="kbd-keys"><kbd>C</kbd></span><span>展开章节目录</span></div>
-              <div><span className="kbd-keys"><kbd>Esc</kbd></span><span>返回书房</span></div>
-            </div>
-          </div>
+          <section className="reader-pop-section" aria-labelledby="reader-shortcuts-heading">
+            <h3 id="reader-shortcuts-heading" className="reader-pop-heading">快捷键说明</h3>
+            <p className="reader-keyboard-tip">
+              用 <kbd>Tab</kbd> / <kbd>Shift+Tab</kbd> 选择按钮或章节，
+              按 <kbd>Enter</kbd> 或 <kbd>Space</kbd> 确认。滑块可用方向键微调，按 <kbd>Esc</kbd> 离开滑块。
+            </p>
+            {readerShortcutGroups.map((group) => (
+              <div key={group.label} className="reader-keyboard-group">
+                <h4>{group.label}</h4>
+                <ul className="reader-kbd-list">
+                  {group.shortcuts.map(({ action, keys, label }) => (
+                    <li key={action}>
+                      <span className="kbd-keys">
+                        {keys.map((key) => <kbd key={key}>{formatReaderShortcut(key)}</kbd>)}
+                      </span>
+                      <span>{label}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </section>
         </div>
       )}
 
@@ -2246,7 +2296,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
         aria-label="漫画阅读区域"
         className={`reader-viewport ${
           prefs.vmode === 'scroll'
-            ? `is-scroll ${prefs.seamlessScroll ? 'seamless' : ''} ${
+            ? `is-scroll ${prefs.showScrollPageGaps ? '' : 'seamless'} ${
                 prefs.rot === 90 || prefs.rot === 270 ? 'horizontal' : 'vertical'
               }`
             : 'is-paged'
@@ -2264,7 +2314,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           if ((e.target as HTMLElement).closest('button, a, input, select')) return;
           if (pendingCanvasClick.current !== null) clearTimeout(pendingCanvasClick.current);
           pendingCanvasClick.current = null;
-          setZoom((z) => (z > 1.1 ? 1 : 2));
+          toggleZoom();
         }}
       >
         {loading && (
@@ -2453,6 +2503,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             value={Math.min(Math.max(1, totalPages), safeCurPg + 1)}
             disabled={totalPages <= 1}
             aria-label="阅读进度"
+            aria-keyshortcuts="P"
             aria-valuetext={`第 ${safeCurPg + 1} 页，共 ${Math.max(1, totalPages)} 页`}
             style={{
               direction: prefs.vmode !== 'scroll' && prefs.direction === 'rtl' ? 'rtl' : 'ltr',
@@ -2471,7 +2522,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               className="reader-dock-btn"
               disabled={atFirstPage && !hasPrevChapter}
               onClick={stepBackward}
-              title="上一页"
+              title="上一页 (,)"
             >
               ‹
             </button>
@@ -2482,7 +2533,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               className="reader-dock-btn"
               disabled={atLastPage && !hasNextChapter}
               onClick={stepForward}
-              title="下一页"
+              title="下一页 (.)"
             >
               ›
             </button>
@@ -2493,22 +2544,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
           {/* Fit / Zoom / Width controls — strictly fixed geometry so buttons NEVER shift under pointer */}
           {prefs.vmode !== 'scroll' ? (
             <div className="reader-dock-group" id="page-fit-controls">
-              {(
-                [
-                  { id: 'contain', label: '适合' },
-                  { id: 'width', label: '适宽' },
-                  { id: 'height', label: '适高' },
-                  { id: 'full', label: '1:1' },
-                ] as Array<{ id: ReaderFitMode; label: string }>
-              ).map((f) => (
+              {FIT_MODES.map((f) => (
                 <button
                   key={f.id}
                   type="button"
                   className={`reader-dock-pill ${prefs.fit === f.id && zoom === 1 ? 'active' : ''}`}
-                  onClick={() => {
-                    updatePrefs({ fit: f.id });
-                    setZoom(1);
-                  }}
+                  onClick={() => changeFit(f.id)}
+                  title={`${f.label} (${f.key})`}
                 >
                   {f.label}
                 </button>
@@ -2609,15 +2651,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             <button
               type="button"
               className="reader-dock-btn"
-              onClick={() => updatePrefs({ rot: (((prefs.rot + 270) % 360) as ReaderRotation) })}
-              title="逆时针旋转 90°"
+              onClick={() => rotate(270)}
+              title="逆时针旋转 90° (Shift+R)"
             >
               <RotateCcw size={14} />
             </button>
             <button
               type="button"
               className="reader-dock-btn"
-              onClick={() => updatePrefs({ rot: (((prefs.rot + 90) % 360) as ReaderRotation) })}
+              onClick={() => rotate(90)}
               title="顺时针旋转 90° (R)"
             >
               <RotateCw size={14} />
@@ -2632,7 +2674,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               type="button"
               className={`reader-dock-pill ${prefs.vmode === 'page' ? 'active' : ''}`}
               onClick={() => updatePrefs({ vmode: 'page' })}
-              title="单页模式 (M)"
+              title="单页模式 (1)"
             >
               <BookOpen size={13} />
               <span>单页</span>
@@ -2641,7 +2683,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               type="button"
               className={`reader-dock-pill desktop-only ${prefs.vmode === 'spread' ? 'active' : ''}`}
               onClick={() => updatePrefs({ vmode: 'spread' })}
-              title="双页画册对开 (M)"
+              title="双页画册对开 (2)"
             >
               <Columns2 size={13} />
               <span>双页</span>
@@ -2650,7 +2692,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
               type="button"
               className={`reader-dock-pill ${prefs.vmode === 'scroll' ? 'active' : ''}`}
               onClick={() => updatePrefs({ vmode: 'scroll' })}
-              title="连续卷轴模式 (M)"
+              title="连续卷轴模式 (3)"
             >
               <ScrollText size={13} />
               <span>卷轴</span>
@@ -2667,7 +2709,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             if (e.target === e.currentTarget) setChaptersOpen(false);
           }}
         >
-          <aside className="reader-chap-drawer" role="dialog" aria-label="章节目录">
+          <aside className="reader-chap-drawer" ref={focusPanel} tabIndex={-1} role="dialog" aria-label="章节目录">
             <header className="reader-chap-header">
               <div>
                 <p className="colophon-kicker">CHAPTER INDEX</p>
@@ -2710,7 +2752,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
             if (e.target === e.currentTarget) setMoreSheetOpen(false);
           }}
         >
-          <div id="more-sheet" className="reader-more-sheet" role="dialog" aria-label="更多操作">
+          <div id="more-sheet" className="reader-more-sheet" ref={focusPanel} tabIndex={-1} role="dialog" aria-label="更多操作">
             {session.kind !== 'edition' && (
               <button
                 type="button"
@@ -2740,7 +2782,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
                 className="reader-sheet-item"
                 onClick={() => {
                   setMoreSheetOpen(false);
-                  navigate(`#album/${encodeURIComponent(session.albumId!)}`);
+                  openWorkDetail();
                 }}
               >
                 <ExternalLink size={16} />
