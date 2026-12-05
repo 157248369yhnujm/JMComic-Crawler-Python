@@ -1,0 +1,2 @@
+# Preserve CRLF in both Windows checkouts and GitHub source archives.
+/start-windows.cmd -text whitespace=cr-at-eol
