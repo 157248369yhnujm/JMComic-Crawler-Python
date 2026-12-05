@@ -167,6 +167,7 @@ cython_debug/
 gemini.md
 
 # JMComic Web UI
+web/.runtime/
 web/user_settings.json
 web/user_settings.json.lock
 web/.settings-*.tmp
