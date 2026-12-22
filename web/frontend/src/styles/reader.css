@@ -221,6 +221,11 @@ html[data-reader-page='true'] body {
   object-fit: contain;
 }
 
+.reader-viewport.seamless .spage img {
+  /* Fill the aspect-ratio box after geometry rounds its dimensions to pixels. */
+  object-fit: fill;
+}
+
 .spage img:not([src]) {
   opacity: 0;
 }
@@ -369,6 +374,13 @@ html[data-reader-page='true'] body {
   opacity: 0;
   pointer-events: none;
   transform: translate(-50%, 14px);
+}
+
+.reader-hud-top.hidden:has(:focus-visible),
+.reader-hud-bottom.hidden:has(:focus-visible) {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(-50%);
 }
 
 /* Reveal HUD gently when hovering top/bottom edge on desktop */
@@ -614,6 +626,9 @@ html[data-reader-page='true'] body {
   right: max(16px, calc(50vw - 460px));
   z-index: 95;
   width: min(350px, calc(100vw - 24px));
+  max-height: calc(100dvh - 84px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 16px 18px;
   border-radius: var(--radius-lg);
   background: var(--reader-hud-bg);
@@ -629,6 +644,7 @@ html[data-reader-page='true'] body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .reader-pop-heading {
@@ -695,27 +711,40 @@ html[data-reader-page='true'] body {
   padding-top: 2px;
 }
 
+.reader-keyboard-tip,
+.reader-keyboard-group h4 {
+  margin: 0;
+  font-size: 0.74rem;
+}
+
+.reader-keyboard-group h4 {
+  margin: 5px 0 6px;
+}
+
 .reader-kbd-list {
   display: flex;
   flex-direction: column;
   gap: 5px;
   font-size: 0.74rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-.reader-kbd-list div {
+.reader-kbd-list li {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
 }
 
 .reader-kbd-list .kbd-keys {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 4px;
 }
 
-.reader-kbd-list kbd {
+.reader-popover kbd {
   font-family: var(--font-mono);
   font-size: 0.66rem;
   padding: 1px 5px;
@@ -802,6 +831,13 @@ html[data-reader-page='true'] body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+@media (min-width: 721px) {
+  .reader-more-sheet {
+    max-width: 420px;
+    margin-inline: auto;
+  }
 }
 
 .reader-sheet-item {

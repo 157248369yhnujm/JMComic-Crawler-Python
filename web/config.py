@@ -7,7 +7,7 @@ import sys
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-SERVER_HOST = '0.0.0.0'  # 监听所有网卡,允许局域网访问;改成 '127.0.0.1' 仅本机访问
+SERVER_HOST = os.environ.get('JMCOMIC_SERVER_HOST', '0.0.0.0')
 SERVER_PORT = 5000
 DEBUG = False
 
