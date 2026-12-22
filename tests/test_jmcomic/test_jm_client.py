@@ -24,6 +24,7 @@ class Test_Client(JmTestConfigurable):
         self.assertIs(result, response)
         client.post.assert_called_once_with(
             '/ajax/favorite_album',
+            retry_on_error=False,
             data={
                 'album_id': '21',
                 'fid': '123',
@@ -46,6 +47,7 @@ class Test_Client(JmTestConfigurable):
         self.assertIs(result, response)
         client.post.assert_called_once_with(
             '/ajax/delete_favorite_album',
+            retry_on_error=False,
             data={
                 'album_id': '21',
             },
