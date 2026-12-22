@@ -59,7 +59,7 @@ export const RankingPage: React.FC = () => {
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    document.title = '风向榜单 · 帙 FOLIO';
+    document.title = '风向榜单 · JM Reader';
   }, []);
 
   useEffect(() => syncOnlineSelectionScope(scope), [scope]);

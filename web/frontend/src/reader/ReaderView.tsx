@@ -1003,7 +1003,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({ query, standalone = fals
   // Update document.title
   useEffect(() => {
     if (session?.chapterTitle) {
-      document.title = `${session.chapterTitle} · 帙 FOLIO`;
+      document.title = `${session.chapterTitle} · JM Reader`;
     }
   }, [session?.chapterTitle]);
 

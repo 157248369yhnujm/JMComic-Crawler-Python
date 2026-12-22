@@ -113,8 +113,8 @@ export const Masthead: React.FC<MastheadProps> = ({ onOpenCommandPalette }) => {
                 <em />
               </span>
               <span className="folio-brand-wordmark">
-                <strong>帙 · FOLIO</strong>
-                <small>MONOGRAPH ARCHIVE</small>
+                <strong>JM Reader</strong>
+                <small>漫画阅读器</small>
               </span>
             </a>
           </div>
@@ -127,8 +127,8 @@ export const Masthead: React.FC<MastheadProps> = ({ onOpenCommandPalette }) => {
           >
             <div className="mobile-drawer-head">
               <span className="folio-brand-wordmark">
-                <strong>帙 · 私人漫画馆</strong>
-                <small>FOLIO ARCHIVE</small>
+                <strong>JM Reader</strong>
+                <small>漫画阅读器</small>
               </span>
               <button
                 type="button"

@@ -70,7 +70,7 @@ https://github.com/user-attachments/assets/63ba2016-ee93-4133-a3e1-31ea6783c400
 - 接口加解密（APP的接口）
 - 批量下载相似漫画智能去重（可选开关，同一漫画的多版本/分卷仅择优下载1份）
 
-## Windows 一键启动 FOLIO 网页版
+## Windows 一键启动 JM Reader 网页版
 
 1. 下载本分支的完整源码 ZIP，并解压到有写入权限的普通文件夹，例如「文档」。
 2. 双击根目录的 `start-windows.cmd`。首次运行需联网，脚本会校验并下载便携版 uv，自动准备 Python 3.13 和应用依赖。

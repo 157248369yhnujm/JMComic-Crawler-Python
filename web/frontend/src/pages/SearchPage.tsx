@@ -76,7 +76,7 @@ export const SearchPage: React.FC = () => {
   const requestSeqRef = useRef(0);
 
   useEffect(() => {
-    document.title = urlQ ? `检索「${urlQ}」 · 帙 FOLIO` : '探索作品 · 帙 FOLIO';
+    document.title = urlQ ? `检索「${urlQ}」 · JM Reader` : '探索作品 · JM Reader';
   }, [urlQ]);
 
   useEffect(() => {

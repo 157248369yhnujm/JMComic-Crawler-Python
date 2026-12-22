@@ -50,7 +50,7 @@ export const FavoritesPage: React.FC = () => {
   const removingIds = useRef(new Set<string>());
 
   useEffect(() => {
-    document.title = '我的收藏 · 帙 FOLIO';
+    document.title = '我的收藏 · JM Reader';
     if (!auth.initialized) {
       void checkAuthStatus();
     }

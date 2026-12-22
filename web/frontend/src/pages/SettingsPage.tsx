@@ -31,7 +31,7 @@ export const SettingsPage: React.FC = () => {
   const [proxyResult, setProxyResult] = useState<ProxyTestResult | null>(null);
 
   useEffect(() => {
-    document.title = '偏好设置 · 帙 FOLIO';
+    document.title = '偏好设置 · JM Reader';
     const controller = new AbortController();
     setLoading(true);
     setLoadError(null);

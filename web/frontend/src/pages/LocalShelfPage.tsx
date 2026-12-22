@@ -97,7 +97,7 @@ export const LocalShelfPage: React.FC<LocalShelfPageProps> = ({ onOpenTagStudio 
   const sentinelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    document.title = '本地书架 · 帙 FOLIO';
+    document.title = '本地书架 · JM Reader';
     void loadLocalLibrary({ force: false });
   }, []);
 

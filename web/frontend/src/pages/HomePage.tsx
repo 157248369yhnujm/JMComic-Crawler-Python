@@ -113,7 +113,7 @@ export const HomePage: React.FC = () => {
   const deskRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    document.title = '阅览室 · 帙 FOLIO';
+    document.title = '阅览室 · JM Reader';
     syncOnlineSelectionScope('home');
   }, []);
 

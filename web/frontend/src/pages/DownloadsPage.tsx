@@ -38,7 +38,7 @@ export const DownloadsPage: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    document.title = '传输队列 · 帙 FOLIO';
+    document.title = '传输队列 · JM Reader';
     void refreshDownloads();
   }, []);
 

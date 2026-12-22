@@ -1,5 +1,5 @@
 #!/bin/bash
-# JMComic Downloader — Linux 便携启动脚本
+# JM Reader — Linux 便携启动脚本
 # 拷贝到任意 Linux 机器：双击或终端运行，自动建 venv、装依赖、启动服务
 
 set -e
@@ -73,7 +73,7 @@ fi
 
 echo
 echo "========================================"
-echo "  JMComic Downloader Web UI"
+echo "  JM Reader"
 echo "  本机访问: http://127.0.0.1:$PORT"
 if [ -n "$LAN_IPS" ]; then
     for ip in $LAN_IPS; do

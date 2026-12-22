@@ -179,3 +179,5 @@ web/测试漫画/
 web/frontend/node_modules/
 
 AGENTS.md
+
+.zcode/
