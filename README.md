@@ -6,7 +6,7 @@
 
 ## 发布版本
 
-Windows 和 Linux 的便携版本及相应说明见本仓库的 Releases。旧版本的文件名可能仍使用 FOLIO。
+Windows 和 Linux 的便携版本及相应说明见本仓库的 Releases。
 
 ## 致谢与许可证
 
